@@ -1021,6 +1021,29 @@ ${itemsHtml}
             throw (lastGroqError || new Error('All Groq models failed to return content.'));
         }
 
+
+        async function callGeminiWithFailover(apiKey, prompt) {
+            const keys = [apiKey, ...NAIL_GEMINI_KEYS].filter((k, i, a) => k && a.indexOf(k) === i);
+            let lastErr = null;
+            for (const key of keys) {
+                for (const model of GEMINI_MODELS) {
+                    try {
+                        const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + key, {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
+                        });
+                        if (!resp.ok) { lastErr = new Error('Gemini ' + model + ' HTTP ' + resp.status); continue; }
+                        const data = await resp.json();
+                        const text = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts && data.candidates[0].content.parts.map(x => x.text || '').join('');
+                        if (text) return text;
+                        lastErr = new Error('Gemini ' + model + ' returned empty text');
+                    } catch (e) { lastErr = e; }
+                }
+            }
+            throw lastErr || new Error('All Gemini keys/models failed');
+        }
+
         async function callAIProvider(apiKey, prompt, maxTokensOverride = null) {
             const activeKey = apiKey || localStorage.getItem('geminiApiKey') || DEFAULT_API_KEY;
             const isGroq = activeKey.startsWith('gsk_');
@@ -1381,6 +1404,8 @@ ${itemsHtml}
                 if (currentMode === 'single') {
                     // MODE 2: In-Depth Single Recipe Prompt
                     prompt = `You are a world-class professional Executive Chef, Recipe Developer, and Food Blogger writing for 'Cozy Plate Recipes' (https://recipes.bilalmania.com).
+STRICT NO-ALCOHOL RULE: Never include wine, champagne, bourbon, brandy, Grand Marnier, beer, or any alcohol as an ingredient, suggested addition, or deglazing liquid. Deglaze with broth or lemon juice only. STRICT KEYWORD FIDELITY: Every recipe block must match the keyword exactly (e.g. Brussels Sprout Chips = crispy leaves/chips only, never halved roasted sprouts; Chicken Tortilla Soup = hot soup with BOTH chicken and tortilla strips/chips in every block). Never use generic filler like 'pantry staples' or 'main ingredient'.
+
 Write a definitive, in-depth, master recipe guide for: '${title}'.
 Target Audience: Home cooks and passionate foodies seeking a foolproof, restaurant-quality meal.
 
@@ -1459,6 +1484,8 @@ IMPORTANT:
                 } else {
                     // MODE 1: Viral Roundup / Listicle Prompt (Existing)
                     prompt = `You are a world-class professional Chef, Recipe Developer, and Food Blogger writing for Pinterest viral pins and Google SEO dominance on 'Cozy Plate Recipes' (https://recipes.bilalmania.com).
+STRICT NO-ALCOHOL RULE: Never include wine, champagne, bourbon, brandy, Grand Marnier, beer, or any alcohol as an ingredient, suggested addition, or deglazing liquid. Deglaze with broth or lemon juice only. STRICT KEYWORD FIDELITY: Every recipe block must match the keyword exactly (e.g. Brussels Sprout Chips = crispy leaves/chips only, never halved roasted sprouts; Chicken Tortilla Soup = hot soup with BOTH chicken and tortilla strips/chips in every block). Never use generic filler like 'pantry staples' or 'main ingredient'.
+
 Write a comprehensive, top-notch, 100% topic-tailored 2026 Recipe master article.
 
 ARTICLE DETAILS:
@@ -1566,6 +1593,8 @@ SERVING_NOTES: (1-2 sentences on serving pairings or storage)
                         }).join('\n');
 
                         const batchPrompt = `You are a professional Chef writing for 'Cozy Plate Recipes' (${keyword}).
+STRICT NO-ALCOHOL RULE: Never include wine, champagne, bourbon, brandy, Grand Marnier, beer, or any alcohol as an ingredient, suggested addition, or deglazing liquid. Deglaze with broth or lemon juice only. STRICT KEYWORD FIDELITY: Every recipe block must match the keyword exactly (e.g. Brussels Sprout Chips = crispy leaves/chips only, never halved roasted sprouts; Chicken Tortilla Soup = hot soup with BOTH chicken and tortilla strips/chips in every block). Never use generic filler like 'pantry staples' or 'main ingredient'.
+
 Article: '${title}' (${category}).
 Write full recipe cards ONLY for these ${batchImgs.length} dishes in order:
 ${batchList}
