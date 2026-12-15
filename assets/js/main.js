@@ -245,4 +245,123 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    // =========================================================================
+    // UNIFIED ADSENSE MANAGER — LAZY LOAD + EMPTY SLOT COLLAPSE + SIDEBAR CHECK
+    // =========================================================================
+    (function initAdManager() {
+        const adUnits = Array.from(document.querySelectorAll('ins.adsbygoogle'));
+        if (!adUnits.length) return;
+
+        function getContainer(ins) {
+            return ins.closest('.ad-section, .sidebar-ad') || ins.parentElement;
+        }
+
+        function checkSidebarCollapse() {
+            document.querySelectorAll('aside.sidebar, aside.post-sidebar, .post-sidebar').forEach((rail) => {
+                const children = Array.from(rail.children).filter((el) => {
+                    const st = window.getComputedStyle(el);
+                    return st.display !== 'none' && el.offsetHeight > 0;
+                });
+                if (children.length === 0) {
+                    rail.style.display = 'none';
+                }
+            });
+        }
+
+        function updateSlotState(ins) {
+            const container = getContainer(ins);
+            if (!container) return;
+            const status = ins.getAttribute('data-ad-status');
+            if (status === 'unfilled') {
+                container.classList.add('ad-collapsed');
+                container.classList.remove('ad-filled');
+                checkSidebarCollapse();
+            } else if (status === 'filled') {
+                container.classList.remove('ad-collapsed');
+                container.classList.add('ad-filled');
+            }
+        }
+
+        function scheduleFallbackCheck(ins) {
+            setTimeout(() => {
+                const status = ins.getAttribute('data-ad-status');
+                if (status === 'filled') {
+                    updateSlotState(ins);
+                    return;
+                }
+                const iframe = ins.querySelector('iframe');
+                const hasHeight = ins.offsetHeight > 12 || (iframe && iframe.offsetHeight > 12);
+                const container = getContainer(ins);
+                if (!hasHeight && container) {
+                    container.classList.add('ad-collapsed');
+                    container.classList.remove('ad-filled');
+                    checkSidebarCollapse();
+                } else if (hasHeight && container) {
+                    container.classList.add('ad-filled');
+                    container.classList.remove('ad-collapsed');
+                }
+            }, 9000);
+        }
+
+        const mo = new MutationObserver((mutations) => {
+            for (const m of mutations) {
+                if (m.type === 'attributes' && m.attributeName === 'data-ad-status') {
+                    updateSlotState(m.target);
+                }
+            }
+        });
+
+        function pushAd(ins) {
+            if (ins.dataset.adPushed === '1') return;
+            if (ins.getAttribute('data-adsbygoogle-status') === 'done') {
+                ins.dataset.adPushed = '1';
+                updateSlotState(ins);
+                scheduleFallbackCheck(ins);
+                return;
+            }
+            // Only push when container has non-zero width (avoids AdSense TagError: availableWidth=0)
+            const rect = ins.getBoundingClientRect();
+            if (rect.width === 0) {
+                const container = getContainer(ins);
+                if (container) container.classList.add('ad-collapsed');
+                return;
+            }
+            ins.dataset.adPushed = '1';
+            try {
+                (window.adsbygoogle = window.adsbygoogle || []).push({});
+            } catch (e) {}
+            scheduleFallbackCheck(ins);
+        }
+
+        const lazyUnits = [];
+        adUnits.forEach((ins) => {
+            mo.observe(ins, { attributes: true, attributeFilter: ['data-ad-status'] });
+            if (ins.getAttribute('data-ad-status')) {
+                updateSlotState(ins);
+            }
+            if (ins.hasAttribute('data-lazy-ad')) {
+                lazyUnits.push(ins);
+            } else {
+                // Already pushed inline — still monitor for collapse
+                scheduleFallbackCheck(ins);
+            }
+        });
+
+        if (lazyUnits.length) {
+            if ('IntersectionObserver' in window) {
+                const io = new IntersectionObserver((entries) => {
+                    entries.forEach((entry) => {
+                        if (entry.isIntersecting) {
+                            io.unobserve(entry.target);
+                            pushAd(entry.target);
+                        }
+                    });
+                }, { rootMargin: '450px 0px' });
+                lazyUnits.forEach((ins) => io.observe(ins));
+            } else {
+                lazyUnits.forEach((ins) => pushAd(ins));
+            }
+        }
+    })();
+
 });
