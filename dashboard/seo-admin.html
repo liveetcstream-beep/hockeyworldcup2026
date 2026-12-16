@@ -946,16 +946,24 @@ ${itemsHtml}
             }
         };
 
-        // Dedicated Groq Caller with timeout & model fallback
+        // Dedicated Groq Caller with smart multi-model rotation (no 52s stall on single model, no 900-token truncation)
         async function callGroqProvider(apiKey, prompt, maxTokensOverride = null, timeoutMs = 60000) {
             const activeKey = apiKey || DEFAULT_GROQ_KEY;
-            const groqModels = ['qwen/qwen3.8-27b', 'openai/gpt-oss-20b', 'openai/gpt-oss-120b'];
+            // Fast, non-reasoning high-TPM models first; reasoning models last with generous token headroom
+            const groqModels = [
+                'llama-3.3-70b-versatile',
+                'meta-llama/llama-4-scout-17b-16e-instruct',
+                'llama-3.1-8b-instant',
+                'openai/gpt-oss-120b',
+                'openai/gpt-oss-20b'
+            ];
             const isShortTest = (!prompt || prompt.length < 80);
-            const baseMaxTokens = maxTokensOverride || (isShortTest ? 50 : 900);
+            const baseMaxTokens = maxTokensOverride || (isShortTest ? 50 : 3200);
 
             let lastGroqError = null;
-            for (const model of groqModels) {
-                for (let attempt = 0; attempt < 3; attempt++) {
+            for (let pass = 0; pass < 2; pass++) {
+                let shortestWaitSec = null;
+                for (const model of groqModels) {
                     const controller = new AbortController();
                     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
                     try {
@@ -965,7 +973,8 @@ ${itemsHtml}
                                 `Connected to Groq AI engine (${model})...`
                             );
                         }
-                        const reqMaxTokens = model.includes('qwen') ? Math.min(baseMaxTokens, 900) : Math.min(baseMaxTokens, 2500);
+                        const isReasoning = model.includes('gpt-oss') || model.includes('qwen');
+                        const reqMaxTokens = isShortTest ? 50 : (isReasoning ? Math.max(baseMaxTokens, 4096) : Math.max(baseMaxTokens, 3200));
                         const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
                             method: 'POST',
                             signal: controller.signal,
@@ -985,7 +994,9 @@ ${itemsHtml}
                         if (data.choices && data.choices[0]) {
                             const choice = data.choices[0];
                             if (choice.finish_reason === 'length') {
-                                throw new Error(`Groq (${model}) output truncated at ${reqMaxTokens} tokens (finish_reason: length).`);
+                                lastGroqError = new Error(`Groq (${model}) output truncated at ${reqMaxTokens} tokens (finish_reason: length).`);
+                                console.warn(lastGroqError.message);
+                                continue;
                             }
                             if (choice.message && choice.message.content) {
                                 return choice.message.content;
@@ -996,26 +1007,32 @@ ${itemsHtml}
                             lastGroqError = new Error(`Groq (${model}): ${errMsg}`);
                             console.warn(`Groq model ${model} error:`, data.error);
                             const waitMatch = errMsg.match(/try again in ([\d\.]+)s/i);
-                            if (waitMatch && attempt < 2 && !errMsg.includes('TPD')) {
-                                const waitSec = Math.min(Math.ceil(parseFloat(waitMatch[1])) + 2, 65);
-                                if (window.updateAiStatus) {
-                                    window.updateAiStatus(
-                                        `⏳ Groq rate limit bucket refilling...`,
-                                        `Pausing ${waitSec}s for token bucket reset, then automatically resuming (${model})...`
-                                    );
-                                }
-                                await new Promise(r => setTimeout(r, waitSec * 1000));
-                                continue;
+                            if (waitMatch && !errMsg.includes('TPD')) {
+                                const w = Math.min(Math.ceil(parseFloat(waitMatch[1])) + 2, 45);
+                                if (shortestWaitSec === null || w < shortestWaitSec) shortestWaitSec = w;
                             }
-                            break;
+                            // Immediately rotate to next Groq model (separate TPM bucket) instead of stalling 52s
+                            continue;
                         }
                     } catch (e) {
                         clearTimeout(timeoutId);
                         const msg = (e.name === 'AbortError') ? `Groq (${model}) request timed out after ${Math.round(timeoutMs/1000)}s` : e.message;
                         lastGroqError = new Error(msg);
                         console.warn(`Groq model ${model} exception:`, e);
-                        break;
+                        continue;
                     }
+                }
+                // Only pause if ALL Groq models were rate-limited on pass 0
+                if (pass === 0 && shortestWaitSec !== null) {
+                    if (window.updateAiStatus) {
+                        window.updateAiStatus(
+                            `⏳ All Groq buckets busy — waiting ${shortestWaitSec}s...`,
+                            `Pausing ${shortestWaitSec}s for fastest Groq token bucket reset, then automatically resuming...`
+                        );
+                    }
+                    await new Promise(r => setTimeout(r, shortestWaitSec * 1000));
+                } else {
+                    break;
                 }
             }
             throw (lastGroqError || new Error('All Groq models failed to return content.'));
@@ -1023,7 +1040,7 @@ ${itemsHtml}
 
 
         async function callGeminiWithFailover(apiKey, prompt) {
-            const keys = [apiKey, ...NAIL_GEMINI_KEYS].filter((k, i, a) => k && a.indexOf(k) === i);
+            const keys = [apiKey, ...NAIL_GEMINI_KEYS].filter((k, i, a) => k && !k.startsWith('gsk_') && a.indexOf(k) === i);
             let lastErr = null;
             for (const key of keys) {
                 for (const model of GEMINI_MODELS) {
