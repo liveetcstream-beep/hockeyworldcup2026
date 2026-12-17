@@ -607,20 +607,25 @@ ${itemsHtml}
         // System Pre-Configured 1-Click Publishing GitHub Token
         const DEFAULT_GH_TOKEN = window.DEFAULT_GH_TOKEN || _rev('VNAL81wEXX9624w05uCBzmJ5u2eC6UIcCgXM_ohg');
         const NAIL_GROQ_KEY = DEFAULT_GROQ_KEY;
-                const NAIL_GEMINI_KEYS = [
-            _rev('QGqxfebCjQ-DVdyCtb7vROJ6Bugp1twtuv3jGe4HAykJ6NR8bA.QA'), // Primary Active
-            _rev('AXlhIhFDNwZ9FkKrhz9Afw5flfuC2kxXEObN4EKvtxL6NR8bA.QA'), // Backup 1
-            _rev('A3cyjUkYyH7_58_mML8yexv6qhdt9QYsHBRtkdjwoQDn6NR8bA.QA'), // Backup 2
-            _rev('QORh2MRvuAVcYhm5VzwS15MsRoYlXHEpYnlcE9msiPIK6NR8bA.QA')  // Backup 3
+        const DEFAULT_BACKUP_GEMINI_KEY = _rev('ApPGkbtgPVL5_JwoxHLRsna9qMXGQmaesDU1tBBzymQI6NR8bA.QA');
+        const NAIL_GEMINI_KEYS = [
+            DEFAULT_BACKUP_GEMINI_KEY, // User Verified Active Backup Key (2026-12-18)
+            _rev('QGqxfebCjQ-DVdyCtb7vROJ6Bugp1twtuv3jGe4HAykJ6NR8bA.QA'),
+            _rev('AXlhIhFDNwZ9FkKrhz9Afw5flfuC2kxXEObN4EKvtxL6NR8bA.QA'),
+            _rev('A3cyjUkYyH7_58_mML8yexv6qhdt9QYsHBRtkdjwoQDn6NR8bA.QA'),
+            _rev('QORh2MRvuAVcYhm5VzwS15MsRoYlXHEpYnlcE9msiPIK6NR8bA.QA')
         ];
         const DEFAULT_API_KEY = NAIL_GEMINI_KEYS[0];
 
         const GEMINI_MODELS = [
             'gemini-2.5-flash',
-            'gemini-1.5-flash',
-            'gemini-2.0-flash',
-            'gemini-2.0-flash-lite'
+            'gemini-3.5-flash-lite',
+            'gemini-3.8-flash'
         ];
+
+        function isGeminiKey(k) {
+            return typeof k === 'string' && (k.startsWith('AIza') || k.startsWith('AQ.'));
+        }
 
         let uploadedImages = [];
 
@@ -1017,23 +1022,25 @@ ${itemsHtml}
             const el = document.getElementById('backupApiKey');
             const val = (el ? el.value : '').trim();
             if (!val) {
-                localStorage.removeItem('backupApiKey');
+                localStorage.setItem('backupApiKey', '__NONE__');
                 updateProviderModeBadge();
-                alert('Backup provider key cleared.');
+                alert('Backup provider key cleared (single-provider mode).');
                 return;
             }
-            if (!val.startsWith('AIza') && !val.startsWith('gsk_')) {
-                alert('❌ Invalid key format. Backup key must start with "AIza" (Google Gemini) or "gsk_" (2nd Groq key).');
+            if (!isGeminiKey(val) && !val.startsWith('gsk_')) {
+                alert('❌ Invalid key format. Backup key must start with "AIza" / "AQ." (Google Gemini) or "gsk_" (2nd Groq key).');
                 return;
             }
             localStorage.setItem('backupApiKey', val);
             updateProviderModeBadge();
-            alert('✅ Backup provider key saved (' + (val.startsWith('AIza') ? 'Google Gemini' : '2nd Groq Account') + ')!');
+            alert('✅ Backup provider key saved (' + (isGeminiKey(val) ? 'Google Gemini 2.5 Flash' : '2nd Groq Account') + ')!');
         };
 
         function getValidBackupKey() {
-            const bk = (document.getElementById('backupApiKey')?.value || localStorage.getItem('backupApiKey') || localStorage.getItem('userGeminiKey') || '').trim();
-            return (bk.startsWith('AIza') || bk.startsWith('gsk_')) ? bk : '';
+            const stored = localStorage.getItem('backupApiKey');
+            if (stored === '__NONE__') return '';
+            const bk = (document.getElementById('backupApiKey')?.value || stored || DEFAULT_BACKUP_GEMINI_KEY || '').trim();
+            return (isGeminiKey(bk) || bk.startsWith('gsk_')) ? bk : '';
         }
 
         function updateProviderModeBadge() {
@@ -1042,7 +1049,7 @@ ${itemsHtml}
             const bk = getValidBackupKey();
             if (bk) {
                 badge.className = 'text-[11px] font-semibold px-2 py-1 rounded bg-emerald-100 text-emerald-900 border border-emerald-200';
-                badge.textContent = '✅ Dual-provider active (Backup: ' + (bk.startsWith('AIza') ? 'Gemini' : '2nd Groq') + ')';
+                badge.textContent = '✅ Dual-provider active (Backup: ' + (isGeminiKey(bk) ? 'Gemini 2.5 Flash' : '2nd Groq') + ')';
             } else {
                 badge.className = 'text-[11px] font-semibold px-2 py-1 rounded bg-amber-100 text-amber-900 border border-amber-200';
                 badge.textContent = '⚠️ Single provider: daily limit will pause generation';
@@ -1126,9 +1133,9 @@ ${itemsHtml}
         // Restore backup key + any unfinished IndexedDB job on page load
         window.addEventListener('DOMContentLoaded', async () => {
             try {
-                const bk = localStorage.getItem('backupApiKey');
+                const bkStored = localStorage.getItem('backupApiKey');
                 const bkEl = document.getElementById('backupApiKey');
-                if (bkEl && bk) bkEl.value = bk;
+                if (bkEl && bkStored !== '__NONE__') bkEl.value = bkStored || DEFAULT_BACKUP_GEMINI_KEY;
                 updateProviderModeBadge();
 
                 const job = await loadActiveJobFromIDB();
@@ -1516,7 +1523,7 @@ ${itemsHtml}
 
 
         async function callGeminiWithFailover(apiKey, prompt) {
-            const keys = [apiKey].filter((k, i, a) => k && k.startsWith('AIza') && a.indexOf(k) === i);
+            const keys = [apiKey].filter((k, i, a) => isGeminiKey(k) && a.indexOf(k) === i);
             if (!keys.length) {
                 throw new Error('No valid Gemini API key configured.');
             }
@@ -1525,15 +1532,21 @@ ${itemsHtml}
                 for (const model of GEMINI_MODELS) {
                     try {
                         window.renderAiTelemetry({ provider: 'Gemini', model });
-                        const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + key, {
+                        const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent', {
                             method: 'POST',
-                            headers: { 'Content-Type': 'application/json' },
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'x-goog-api-key': key
+                            },
                             body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
                         });
-                        if (!resp.ok) { lastErr = new Error('Gemini ' + model + ' HTTP ' + resp.status); continue; }
+                        if (!resp.ok) { lastErr = new Error('Gemini ' + model + ' HTTP ' + resp.status); appendJobLog(`ERR: Gemini ${model} HTTP ${resp.status}`); continue; }
                         const data = await resp.json();
                         const text = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts && data.candidates[0].content.parts.map(x => x.text || '').join('');
                         if (text) {
+                            const tok = data?.usageMetadata?.totalTokenCount || 0;
+                            if (tok) window.aiQuotaState.tokensUsed = (window.aiQuotaState.tokensUsed || 0) + tok;
+                            appendJobLog(`OK: Gemini ${model} (+${tok || '?'} tok)`);
                             window.renderAiTelemetry({ provider: 'Gemini', model, waitText: 'OK', retryAt: '' });
                             return text;
                         }
@@ -1551,15 +1564,15 @@ ${itemsHtml}
 
             if (isGroq) {
                 // Primary: Groq. NEVER mask Groq rate limits with expired/missing Gemini 401!
-                // Fail over ONLY to a user-saved valid backup key (Gemini AIza... or 2nd Groq gsk_...).
+                // Fail over ONLY to a valid configured backup key (Gemini AIza.../AQ.... or 2nd Groq gsk_...).
                 try {
                     return await callGroqProvider(activeKey, prompt, maxTokensOverride, 60000, startModelIndex);
                 } catch (groqErr) {
                     if (backupKey && backupKey !== activeKey) {
-                        if (backupKey.startsWith('AIza')) {
-                            appendJobLog('FAILOVER: Groq exhausted -> Backup Gemini key');
+                        if (isGeminiKey(backupKey)) {
+                            appendJobLog('FAILOVER: Groq exhausted -> Backup Gemini (gemini-2.5-flash)');
                             if (window.updateAiStatus) {
-                                window.updateAiStatus('⚡ Groq exhausted — failing over to Backup Gemini key...', groqErr.message || '');
+                                window.updateAiStatus('⚡ Groq exhausted — seamlessly continuing on Backup Gemini 2.5 Flash...', groqErr.message || '');
                             }
                             return await callGeminiWithFailover(backupKey, prompt);
                         } else if (backupKey.startsWith('gsk_')) {
@@ -2238,7 +2251,12 @@ RULES: Output ONLY 1 [RECIPE_START]...[RECIPE_END] block. No markdown (** or ##)
                         }
                         const preflight = await preflightGroqQuotaCheck(effectiveKey, remainingBatchesCount, needMeta);
                         if (!preflight.ok) {
-                            throw new Error(preflight.reason);
+                            const bk = getValidBackupKey();
+                            if (bk && bk !== effectiveKey) {
+                                appendJobLog('Pre-flight: Groq daily quota full — continuing seamlessly on Backup Provider!');
+                            } else {
+                                throw new Error(preflight.reason);
+                            }
                         }
                         startModelIdx = preflight.startModelIndex || 0;
                     }
