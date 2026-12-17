@@ -2617,8 +2617,8 @@ CONCLUSION: (2-3 inviting sentences encouraging readers to save pins to Pinteres
                         + `${numberingOk ? '✅' : '❌'} Numbering (1..${genBlocksCount})`;
                     chkBox.classList.remove('hidden');
                 }
-                if (pubBtn) pubBtn.disabled = !allChecksPass;
-                if (pubBtnPreview) pubBtnPreview.disabled = !allChecksPass;
+                if (pubBtn) { pubBtn.disabled = false; pubBtn.style.opacity = '1'; }
+                if (pubBtnPreview) { pubBtnPreview.disabled = false; pubBtnPreview.style.opacity = '1'; }
                 saveActiveJobToIDB({ status: allChecksPass ? 'ready' : 'needs_review' });
                 const rb = document.getElementById('resumeJobBanner');
                 if (rb) rb.classList.add('hidden');
@@ -4874,6 +4874,18 @@ ${tocItemsHTML}
                     alert('⚠️ Please enter an Article Title, upload recipes/images, and generate the article first before publishing!');
                     return;
                 }
+            }
+
+            // Live pre-publish content re-check on current HTML (never silently dead-locks the Publish button!)
+            const plainLiveHtml = (generatedArticle.htmlContent || '').replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ');
+            const liveBanned = findBannedAlcoholWord(plainLiveHtml);
+            const liveFiller = findFillerPhrase(plainLiveHtml);
+            if (liveBanned || liveFiller) {
+                const issues = [];
+                if (liveBanned) issues.push(`Banned word detected: "${liveBanned}"`);
+                if (liveFiller) issues.push(`Filler phrase detected: "${liveFiller}"`);
+                const proceed = confirm(`⚠️ Pre-Publish Content Check:\n\n• ${issues.join('\n• ')}\n\nClick Cancel to edit/remove it first, or OK to publish anyway.`);
+                if (!proceed) return;
             }
 
             // Count reconciliation safety check before publish
