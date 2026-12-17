@@ -1220,9 +1220,10 @@ ${itemsHtml}
         }
 
         function parseGroqRateLimitInfo(errMsg, model) {
-            const isTPD = /\bTPD\b|tokens per day/i.test(errMsg);
-            const isTPM = /\bTPM\b|tokens per minute/i.test(errMsg);
-            const limitType = isTPD ? 'TPD' : (isTPM ? 'TPM' : 'Rate Limit');
+            const isRPD = /\bRPD\b|requests per day/i.test(errMsg);
+            const isTPD = /\bTPD\b|tokens per day/i.test(errMsg) || isRPD;
+            const isTPM = !isTPD && (/\bTPM\b|tokens per minute|\bRPM\b|requests per minute/i.test(errMsg));
+            const limitType = isRPD ? 'RPD' : (isTPD ? 'TPD' : (isTPM ? 'TPM' : 'Rate Limit'));
             const limM = errMsg.match(/Limit\s+(\d+)/i);
             const usedM = errMsg.match(/Used\s+(\d+)/i);
             const reqM = errMsg.match(/Requested\s+(\d+)/i);
