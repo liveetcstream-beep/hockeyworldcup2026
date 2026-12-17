@@ -320,6 +320,34 @@ ${itemsHtml}
                     </div>
 
                     <div id="apiKeyStatus" class="mt-2.5 text-xs font-semibold"></div>
+                    <!-- Optional Second / Backup Provider Key (Gemini AIza... or 2nd Groq gsk_...) -->
+                    <div class="mt-2.5 flex flex-wrap items-center gap-2">
+                        <input type="password" id="backupApiKey"
+                            class="flex-1 min-w-[220px] px-3 py-1.5 border border-stone-300 rounded-lg bg-white text-xs font-mono text-stone-700"
+                            placeholder="Optional Backup Key (Gemini AIza... or 2nd Groq gsk_... for uninterrupted failover)">
+                        <button type="button" onclick="saveBackupApiKey()" class="text-xs bg-stone-700 hover:bg-stone-800 text-white px-3 py-1.5 rounded-lg font-semibold">💾 Save Backup Key</button>
+                        <span id="providerModeBadge" class="text-[11px] font-semibold px-2 py-1 rounded bg-amber-100 text-amber-900 border border-amber-200">⚠️ Single provider: daily limit will pause generation</span>
+                    </div>
+                    <!-- Persistent Job Resume Banner (shown on reload if unfinished job exists in IndexedDB) -->
+                    <div id="resumeJobBanner" class="hidden mt-2.5 p-3 rounded-xl bg-blue-50 border-2 border-blue-300 text-xs text-blue-950 flex flex-wrap items-center justify-between gap-2">
+                        <span id="resumeJobText" class="font-semibold"></span>
+                        <div class="flex items-center gap-2">
+                            <button type="button" onclick="generateWithGemini()" class="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold text-xs">▶️ Resume Generation</button>
+                            <button type="button" onclick="discardSavedJob()" class="px-2.5 py-1.5 bg-white hover:bg-red-50 text-red-700 border border-red-300 rounded-lg font-semibold text-xs">🗑️ Discard Job</button>
+                        </div>
+                    </div>
+                    <!-- Live Telemetry + Observability Bar -->
+                    <div id="aiTelemetryBar" class="mt-2 px-3 py-2 rounded-lg bg-stone-100 border border-stone-200 text-[11px] font-mono text-stone-700 flex flex-wrap items-center justify-between gap-2">
+                        <span id="aiTelemetryText">Provider: Ready | Model: — | Tokens: 0 | Quota/Wait: Ready</span>
+                        <div class="flex items-center gap-1.5">
+                            <button type="button" onclick="toggleJobLogDrawer()" class="px-2 py-0.5 bg-white hover:bg-stone-200 text-stone-800 rounded border border-stone-300 font-sans font-semibold text-[11px]">📋 Job Log</button>
+                            <button type="button" onclick="copyJobLog()" class="px-2 py-0.5 bg-white hover:bg-stone-200 text-stone-800 rounded border border-stone-300 font-sans font-semibold text-[11px]">📑 Copy Log</button>
+                            <button type="button" id="clearBatchCacheBtn" onclick="clearCurrentBatchCache()" class="hidden px-2 py-0.5 bg-amber-100 hover:bg-amber-200 text-amber-900 rounded border border-amber-300 font-sans font-semibold text-[11px]">🗑️ Clear Cache</button>
+                        </div>
+                    </div>
+                    <div id="jobLogDrawer" class="hidden mt-1.5 p-2.5 rounded-lg bg-stone-900 text-green-300 font-mono text-[10px] max-h-40 overflow-y-auto whitespace-pre-wrap">No job events yet.</div>
+                    <div id="publishChecklistBox" class="hidden mt-2 p-3 rounded-lg bg-emerald-50 border border-emerald-300 text-xs text-emerald-900 font-semibold"></div>
+                    <div id="bannedWordFlagBanner" class="hidden mt-2 p-3 rounded-lg bg-red-50 border-2 border-red-300 text-xs text-red-900 font-semibold"></div>
 
                 </div>
 
@@ -946,8 +974,416 @@ ${itemsHtml}
             }
         };
 
-        // Dedicated Groq Caller with smart multi-model rotation (no 52s stall on single model, no 900-token truncation)
-        async function callGroqProvider(apiKey, prompt, maxTokensOverride = null, timeoutMs = 60000) {
+        // =========================================================================
+        // TELEMETRY, QUOTA PARSING, BATCH RESUME CACHE & BANNED-WORD SELF-CHECK
+        // =========================================================================
+        window.aiQuotaState = {
+            provider: 'Groq',
+            model: '—',
+            batchInfo: '',
+            tokensUsed: 0,
+            limitType: '',
+            used: null,
+            limit: null,
+            remainingTokens: null,
+            waitText: 'Ready',
+            retryAt: ''
+        };
+        window.activeJobLog = [];
+        window.autoResumeTimerId = null;
+        window.modelBucketState = {};
+
+        function appendJobLog(msg) {
+            const ts = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+            const line = `[${ts}] ${msg}`;
+            window.activeJobLog.push(line);
+            if (window.activeJobLog.length > 200) window.activeJobLog.shift();
+            const drawer = document.getElementById('jobLogDrawer');
+            if (drawer) drawer.textContent = window.activeJobLog.join('\n');
+        }
+
+        window.toggleJobLogDrawer = function() {
+            const d = document.getElementById('jobLogDrawer');
+            if (d) d.classList.toggle('hidden');
+        };
+
+        window.copyJobLog = function() {
+            const txt = window.activeJobLog.length ? window.activeJobLog.join('\n') : 'No job log entries yet.';
+            if (navigator.clipboard) navigator.clipboard.writeText(txt).then(() => alert('📋 Job log copied to clipboard!')).catch(() => prompt('Copy job log:', txt));
+            else prompt('Copy job log:', txt);
+        };
+
+        window.saveBackupApiKey = function() {
+            const el = document.getElementById('backupApiKey');
+            const val = (el ? el.value : '').trim();
+            if (!val) {
+                localStorage.removeItem('backupApiKey');
+                updateProviderModeBadge();
+                alert('Backup provider key cleared.');
+                return;
+            }
+            if (!val.startsWith('AIza') && !val.startsWith('gsk_')) {
+                alert('❌ Invalid key format. Backup key must start with "AIza" (Google Gemini) or "gsk_" (2nd Groq key).');
+                return;
+            }
+            localStorage.setItem('backupApiKey', val);
+            updateProviderModeBadge();
+            alert('✅ Backup provider key saved (' + (val.startsWith('AIza') ? 'Google Gemini' : '2nd Groq Account') + ')!');
+        };
+
+        function getValidBackupKey() {
+            const bk = (document.getElementById('backupApiKey')?.value || localStorage.getItem('backupApiKey') || localStorage.getItem('userGeminiKey') || '').trim();
+            return (bk.startsWith('AIza') || bk.startsWith('gsk_')) ? bk : '';
+        }
+
+        function updateProviderModeBadge() {
+            const badge = document.getElementById('providerModeBadge');
+            if (!badge) return;
+            const bk = getValidBackupKey();
+            if (bk) {
+                badge.className = 'text-[11px] font-semibold px-2 py-1 rounded bg-emerald-100 text-emerald-900 border border-emerald-200';
+                badge.textContent = '✅ Dual-provider active (Backup: ' + (bk.startsWith('AIza') ? 'Gemini' : '2nd Groq') + ')';
+            } else {
+                badge.className = 'text-[11px] font-semibold px-2 py-1 rounded bg-amber-100 text-amber-900 border border-amber-200';
+                badge.textContent = '⚠️ Single provider: daily limit will pause generation';
+            }
+        }
+
+        // IndexedDB Persistent Article Job Store (survives reload, browser close, provider limits — stores 35+ images cleanly)
+        function openJobsDB() {
+            return new Promise((resolve, reject) => {
+                if (!window.indexedDB) return resolve(null);
+                const req = indexedDB.open('CozyPortalJobsDB', 1);
+                req.onupgradeneeded = (e) => {
+                    const db = e.target.result;
+                    if (!db.objectStoreNames.contains('jobs')) db.createObjectStore('jobs', { keyPath: 'id' });
+                };
+                req.onsuccess = (e) => resolve(e.target.result);
+                req.onerror = () => resolve(null);
+            });
+        }
+
+        async function saveActiveJobToIDB(extra = {}) {
+            try {
+                const db = await openJobsDB();
+                if (!db) return;
+                const slug = (document.getElementById('articleSlug')?.value || '').trim();
+                const title = (document.getElementById('articleTitle')?.value || '').trim();
+                const keyword = (document.getElementById('focusKeyword')?.value || '').trim();
+                const category = (document.getElementById('articleCategory')?.value || '').trim();
+                const seoDescription = (document.getElementById('seoDescription')?.value || '').trim();
+                const imgs = (typeof uploadedImages !== 'undefined' && Array.isArray(uploadedImages)) ? uploadedImages : [];
+                if (!title && !slug && imgs.length === 0) return;
+
+                const job = Object.assign({
+                    id: 'activeJob',
+                    slug, title, keyword, category, seoDescription,
+                    articleMode: window.currentArticleMode || 'listicle',
+                    images: imgs.map(im => ({ url: im.url, previewUrl: im.previewUrl || '', name: im.name, alt: im.alt || '', file: im.file || null })),
+                    tokensUsed: window.aiQuotaState.tokensUsed || 0,
+                    jobLog: window.activeJobLog.slice(-150),
+                    status: 'in_progress',
+                    updatedAt: Date.now()
+                }, extra);
+
+                const tx = db.transaction('jobs', 'readwrite');
+                tx.objectStore('jobs').put(job);
+            } catch (e) { console.warn('IDB save note:', e); }
+        }
+
+        async function loadActiveJobFromIDB() {
+            try {
+                const db = await openJobsDB();
+                if (!db) return null;
+                return await new Promise((resolve) => {
+                    const tx = db.transaction('jobs', 'readonly');
+                    const req = tx.objectStore('jobs').get('activeJob');
+                    req.onsuccess = () => resolve(req.result || null);
+                    req.onerror = () => resolve(null);
+                });
+            } catch (e) { return null; }
+        }
+
+        async function clearActiveJobFromIDB() {
+            try {
+                const db = await openJobsDB();
+                if (!db) return;
+                const tx = db.transaction('jobs', 'readwrite');
+                tx.objectStore('jobs').delete('activeJob');
+            } catch (e) {}
+            const banner = document.getElementById('resumeJobBanner');
+            if (banner) banner.classList.add('hidden');
+        }
+
+        window.discardSavedJob = async function() {
+            if (window.autoResumeTimerId) { clearTimeout(window.autoResumeTimerId); window.autoResumeTimerId = null; }
+            window.clearCurrentBatchCache(true);
+            await clearActiveJobFromIDB();
+            appendJobLog('Saved job discarded by user.');
+            alert('🗑️ Saved job & cached batches cleared.');
+        };
+
+        // Restore backup key + any unfinished IndexedDB job on page load
+        window.addEventListener('DOMContentLoaded', async () => {
+            try {
+                const bk = localStorage.getItem('backupApiKey');
+                const bkEl = document.getElementById('backupApiKey');
+                if (bkEl && bk) bkEl.value = bk;
+                updateProviderModeBadge();
+
+                const job = await loadActiveJobFromIDB();
+                if (job && (job.title || (job.images && job.images.length))) {
+                    if (job.title && document.getElementById('articleTitle')) document.getElementById('articleTitle').value = job.title;
+                    if (job.keyword && document.getElementById('focusKeyword')) document.getElementById('focusKeyword').value = job.keyword;
+                    if (job.slug && document.getElementById('articleSlug')) document.getElementById('articleSlug').value = job.slug;
+                    if (job.category && document.getElementById('articleCategory')) document.getElementById('articleCategory').value = job.category;
+                    if (job.seoDescription && document.getElementById('seoDescription')) document.getElementById('seoDescription').value = job.seoDescription;
+                    if (Array.isArray(job.images) && job.images.length > 0) {
+                        uploadedImages = job.images;
+                        window.uploadedImages = uploadedImages;
+                        if (typeof displayImages === 'function') displayImages();
+                    }
+                    if (Array.isArray(job.jobLog) && job.jobLog.length) {
+                        window.activeJobLog = job.jobLog;
+                        const d = document.getElementById('jobLogDrawer');
+                        if (d) d.textContent = window.activeJobLog.join('\n');
+                    }
+                    const bc = loadBatchCache(job.slug, (job.images || []).length);
+                    const doneCount = Object.keys(bc.data.batches || {}).length;
+                    const totalB = Math.ceil(((job.images || []).length || 1) / 2);
+                    const banner = document.getElementById('resumeJobBanner');
+                    const txt = document.getElementById('resumeJobText');
+                    if (banner && txt) {
+                        txt.textContent = `🔄 Unfinished Job Restored: "${job.title || job.slug}" — ${(job.images || []).length} images loaded, ${doneCount}/${totalB} batches saved.`;
+                        banner.classList.remove('hidden');
+                    }
+                    window.renderAiTelemetry({ batchInfo: `Restored ${doneCount}/${totalB} batches`, tokensUsed: job.tokensUsed || 0 });
+                }
+            } catch (e) { console.warn('Job restore note:', e); }
+        });
+
+        window.renderAiTelemetry = function(patch = {}) {
+            Object.assign(window.aiQuotaState, patch);
+            const st = window.aiQuotaState;
+            const el = document.getElementById('aiTelemetryText');
+            if (el) {
+                const parts = [
+                    `Provider: ${st.provider || '—'}`,
+                    `Model: ${st.model || '—'}`
+                ];
+                if (st.batchInfo) parts.push(`Batch: ${st.batchInfo}`);
+                if (st.tokensUsed) parts.push(`Tokens: ${Number(st.tokensUsed).toLocaleString()}`);
+                if (st.limitType && st.used !== null && st.limit !== null) {
+                    parts.push(`${st.limitType}: ${Number(st.used).toLocaleString()}/${Number(st.limit).toLocaleString()}`);
+                } else if (st.remainingTokens !== null) {
+                    parts.push(`Rem: ${Number(st.remainingTokens).toLocaleString()}`);
+                }
+                const waitStr = st.retryAt ? `${st.waitText} (retry ${st.retryAt})` : (st.waitText || 'Ready');
+                parts.push(`Quota/Wait: ${waitStr}`);
+                el.textContent = parts.join(' | ');
+            }
+            const clearBtn = document.getElementById('clearBatchCacheBtn');
+            if (clearBtn) {
+                const key = getActiveBatchCacheKey();
+                const hasCache = !!(key && localStorage.getItem(key));
+                clearBtn.classList.toggle('hidden', !hasCache);
+            }
+        };
+
+        function parseWaitSecondsFromText(msg) {
+            if (!msg) return null;
+            // Supports "28m39.5s", "1h2m10s", "52.3s", "450ms"
+            const m = msg.match(/try again in\s+(?:(\d+)h)?(?:(\d+)m)?([\d\.]+)(ms|s)/i);
+            if (!m) return null;
+            const hrs = m[1] ? parseInt(m[1], 10) : 0;
+            const mins = m[2] ? parseInt(m[2], 10) : 0;
+            const val = parseFloat(m[3] || '0');
+            const unit = (m[4] || 's').toLowerCase();
+            const secs = unit === 'ms' ? (val / 1000) : val;
+            return Math.ceil(hrs * 3600 + mins * 60 + secs);
+        }
+
+        function formatRetryAtTime(waitSec) {
+            if (!waitSec || waitSec <= 0) return '';
+            const d = new Date(Date.now() + waitSec * 1000);
+            return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+        }
+
+        function formatWaitDuration(waitSec) {
+            if (!waitSec || waitSec <= 0) return '0s';
+            const h = Math.floor(waitSec / 3600);
+            const m = Math.floor((waitSec % 3600) / 60);
+            const s = waitSec % 60;
+            if (h > 0) return `${h}h${m}m${s}s`;
+            if (m > 0) return `${m}m${s}s`;
+            return `${s}s`;
+        }
+
+        function parseGroqRateLimitInfo(errMsg, model) {
+            const isTPD = /\bTPD\b|tokens per day/i.test(errMsg);
+            const isTPM = /\bTPM\b|tokens per minute/i.test(errMsg);
+            const limitType = isTPD ? 'TPD' : (isTPM ? 'TPM' : 'Rate Limit');
+            const limM = errMsg.match(/Limit\s+(\d+)/i);
+            const usedM = errMsg.match(/Used\s+(\d+)/i);
+            const reqM = errMsg.match(/Requested\s+(\d+)/i);
+            const waitSec = parseWaitSecondsFromText(errMsg);
+            const retryAt = waitSec ? formatRetryAtTime(waitSec) : '';
+            const waitText = waitSec ? formatWaitDuration(waitSec) : 'Unknown wait';
+            const limit = limM ? parseInt(limM[1], 10) : null;
+            const used = usedM ? parseInt(usedM[1], 10) : null;
+            const requested = reqM ? parseInt(reqM[1], 10) : null;
+
+            const summary = `Groq ${limitType} limit on ${model}`
+                + (used !== null && limit !== null ? ` (Used ${used.toLocaleString()} / ${limit.toLocaleString()}${requested ? `, Requested ${requested.toLocaleString()}` : ''})` : '')
+                + (waitSec ? ` — retry in ${waitText} (after ${retryAt})` : '')
+                + `. Raw: ${errMsg}`;
+
+            return { isTPD, isTPM, limitType, limit, used, requested, waitSec, waitText, retryAt, summary };
+        }
+
+        function getActiveBatchCacheKey(slugOverride = null, imgCountOverride = null) {
+            const slug = slugOverride || (document.getElementById('articleSlug')?.value || '').trim()
+                || (document.getElementById('articleTitle')?.value || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+            const cnt = (imgCountOverride !== null) ? imgCountOverride : (Array.isArray(window.uploadedImages) ? window.uploadedImages.length : (typeof uploadedImages !== 'undefined' ? uploadedImages.length : 0));
+            if (!slug || !cnt) return null;
+            return `cozy_batch_cache::${slug}::${cnt}`;
+        }
+
+        function loadBatchCache(slug, imgCount) {
+            const key = getActiveBatchCacheKey(slug, imgCount);
+            if (!key) return { key: null, data: { metaText: '', batches: {}, models: {} } };
+            try {
+                const raw = localStorage.getItem(key);
+                if (raw) {
+                    const parsed = JSON.parse(raw);
+                    if (parsed && typeof parsed === 'object') {
+                        return { key, data: { metaText: parsed.metaText || '', batches: parsed.batches || {}, models: parsed.models || {}, updatedAt: parsed.updatedAt || 0 } };
+                    }
+                }
+            } catch (e) { console.warn('Batch cache read error:', e); }
+            return { key, data: { metaText: '', batches: {}, models: {} } };
+        }
+
+        function saveBatchCache(key, data) {
+            if (!key) return;
+            try {
+                data.updatedAt = Date.now();
+                localStorage.setItem(key, JSON.stringify(data));
+                window.renderAiTelemetry({});
+            } catch (e) { console.warn('Batch cache save error:', e); }
+        }
+
+        window.clearCurrentBatchCache = function(silent = false) {
+            const key = getActiveBatchCacheKey();
+            if (key) {
+                localStorage.removeItem(key);
+                window.renderAiTelemetry({ batchInfo: 'Cache cleared' });
+                if (!silent) alert('✅ Saved batch progress cleared for this article. Next generation will start fresh from Batch 1.');
+            }
+        };
+
+        // Banned alcohol words + filler phrases regex
+        const BANNED_ALCOHOL_REGEX = /\b(alcohol|alcoholic|wine|wines|champagne|prosecco|bourbon|brandy|cognac|whiskey|whisky|rum|vodka|gin|tequila|liqueur|grand\s+marnier|amaretto|kahlua|marsala|sherry|vermouth|beer|ale|lager|stout|cider|cocktail|cocktails|margarita|martini|mojito|sangria|mimosa|sake|mirin)\b/i;
+        const BANNED_FILLER_REGEX = /\b(pantry\s+staples|main\s+ingredient|your\s+favorite\s+seasoning|lorem\s+ipsum|placeholder\s+recipe)\b/i;
+
+        function findBannedAlcoholWord(text) {
+            if (!text) return null;
+            const m = String(text).match(BANNED_ALCOHOL_REGEX);
+            return m ? m[0] : null;
+        }
+
+        function findFillerPhrase(text) {
+            if (!text) return null;
+            const m = String(text).match(BANNED_FILLER_REGEX);
+            return m ? m[0] : null;
+        }
+
+        function checkBlockCompleteness(blk) {
+            if (!blk) return 'empty block';
+            const reqFields = ['H2_TITLE:', 'INGREDIENTS:', 'INSTRUCTIONS:', 'CHEF_TIP:'];
+            for (const rf of reqFields) {
+                const m = blk.match(new RegExp(rf + '\\s*([^\\n]+)', 'i'));
+                if (!m || m[1].trim().length < 6) return `missing/truncated ${rf.replace(':', '')}`;
+            }
+            return null;
+        }
+
+        // Pre-flight Groq quota check before burning tokens on Batch 1
+        async function preflightGroqQuotaCheck(apiKey, remainingBatches, needMeta) {
+            const estimatedTokensNeeded = (remainingBatches * 1800) + (needMeta ? 1000 : 0);
+            if (estimatedTokensNeeded <= 0) return { ok: true, estimatedTokensNeeded: 0 };
+
+            const probeModel = 'llama-3.3-70b-versatile';
+            window.renderAiTelemetry({ provider: 'Groq', model: probeModel, waitText: 'Checking quota...' });
+            try {
+                const resp = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
+                    body: JSON.stringify({
+                        model: probeModel,
+                        messages: [{ role: 'user', content: 'OK' }],
+                        max_tokens: 1,
+                        temperature: 0
+                    })
+                });
+                const remTokensHdr = resp.headers.get('x-ratelimit-remaining-tokens');
+                const limTokensHdr = resp.headers.get('x-ratelimit-limit-tokens');
+                const resetTokensHdr = resp.headers.get('x-ratelimit-reset-tokens');
+                const data = await resp.json();
+
+                if (data.error) {
+                    const errMsg = data.error.message || 'Groq pre-flight error';
+                    const info = parseGroqRateLimitInfo(errMsg, probeModel);
+                    window.renderAiTelemetry({
+                        provider: 'Groq',
+                        model: probeModel,
+                        limitType: info.limitType,
+                        used: info.used,
+                        limit: info.limit,
+                        waitText: info.waitText,
+                        retryAt: info.retryAt
+                    });
+                    if (info.isTPD) {
+                        // Primary model daily quota exhausted — check if backup Groq model (llama-4-scout / 8b-instant) has quota
+                        const backupModels = ['meta-llama/llama-4-scout-17b-16e-instruct', 'llama-3.1-8b-instant'];
+                        for (const bm of backupModels) {
+                            const br = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
+                                body: JSON.stringify({ model: bm, messages: [{ role: 'user', content: 'OK' }], max_tokens: 1, temperature: 0 })
+                            });
+                            const bd = await br.json();
+                            if (!bd.error) {
+                                window.renderAiTelemetry({ provider: 'Groq', model: bm, waitText: `Primary TPD full; using ${bm}` });
+                                return { ok: true, startModelIndex: bm === backupModels[0] ? 1 : 2, estimatedTokensNeeded };
+                            }
+                        }
+                        const retryMsg = info.retryAt
+                            ? `Not enough Groq daily quota (TPD${info.used !== null && info.limit !== null ? `: ${info.used.toLocaleString()}/${info.limit.toLocaleString()}` : ''}, need ~${estimatedTokensNeeded.toLocaleString()} tokens for ${remainingBatches} remaining batches). Retry after ${info.retryAt} (in ${info.waitText}).`
+                            : `Not enough Groq daily quota (TPD exhausted). ${info.summary}`;
+                        return { ok: false, reason: retryMsg, info };
+                    }
+                } else {
+                    const remNum = remTokensHdr ? parseInt(remTokensHdr, 10) : null;
+                    const limNum = limTokensHdr ? parseInt(limTokensHdr, 10) : null;
+                    window.renderAiTelemetry({
+                        provider: 'Groq',
+                        model: probeModel,
+                        remainingTokens: remNum,
+                        waitText: resetTokensHdr ? `OK (reset ${resetTokensHdr})` : 'OK',
+                        retryAt: ''
+                    });
+                    // Note: x-ratelimit-remaining-tokens is typically TPM (per-minute), not TPD; only hard-block if TPD error returned above
+                    return { ok: true, startModelIndex: 0, remainingTokens: remNum, limitTokens: limNum, estimatedTokensNeeded };
+                }
+            } catch (e) {
+                console.warn('Pre-flight quota check skipped due to network error:', e);
+            }
+            return { ok: true, startModelIndex: 0, estimatedTokensNeeded };
+        }
+
+        // Dedicated Groq Caller with smart multi-model rotation, startModelIndex, and exact TPM/TPD telemetry
+        async function callGroqProvider(apiKey, prompt, maxTokensOverride = null, timeoutMs = 60000, startModelIndex = 0) {
             const activeKey = apiKey || DEFAULT_GROQ_KEY;
             // Fast, non-reasoning high-TPM models first; reasoning models last with generous token headroom
             const groqModels = [
@@ -957,16 +1393,20 @@ ${itemsHtml}
                 'openai/gpt-oss-120b',
                 'openai/gpt-oss-20b'
             ];
+            const orderedModels = groqModels.slice(startModelIndex % groqModels.length).concat(groqModels.slice(0, startModelIndex % groqModels.length));
             const isShortTest = (!prompt || prompt.length < 80);
             const baseMaxTokens = maxTokensOverride || (isShortTest ? 50 : 3200);
 
             let lastGroqError = null;
+            let bestRateInfo = null;
             for (let pass = 0; pass < 2; pass++) {
-                let shortestWaitSec = null;
-                for (const model of groqModels) {
+                let shortestTpmWaitSec = null;
+                let allTPD = true;
+                for (const model of orderedModels) {
                     const controller = new AbortController();
                     const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
                     try {
+                        window.renderAiTelemetry({ provider: 'Groq', model });
                         if (window.updateAiStatus) {
                             window.updateAiStatus(
                                 `⚡ Generating with Groq (${model})...`,
@@ -990,61 +1430,100 @@ ${itemsHtml}
                             })
                         });
                         clearTimeout(timeoutId);
+                        const remHdr = resp.headers.get('x-ratelimit-remaining-tokens');
+                        if (remHdr) window.renderAiTelemetry({ remainingTokens: parseInt(remHdr, 10) });
+
                         const data = await resp.json();
                         if (data.choices && data.choices[0]) {
                             const choice = data.choices[0];
+                            if (data.usage && data.usage.total_tokens) {
+                                window.aiQuotaState.tokensUsed = (window.aiQuotaState.tokensUsed || 0) + data.usage.total_tokens;
+                            }
                             if (choice.finish_reason === 'length') {
+                                allTPD = false;
                                 lastGroqError = new Error(`Groq (${model}) output truncated at ${reqMaxTokens} tokens (finish_reason: length).`);
+                                appendJobLog(`TRUNCATED: ${model} at ${reqMaxTokens} tokens`);
                                 console.warn(lastGroqError.message);
                                 continue;
                             }
                             if (choice.message && choice.message.content) {
+                                appendJobLog(`OK: Groq ${model} (+${data.usage?.total_tokens || '?'} tok)`);
+                                window.renderAiTelemetry({ provider: 'Groq', model, waitText: 'OK', retryAt: '' });
                                 return choice.message.content;
                             }
                         }
                         if (data.error) {
                             const errMsg = data.error.message || 'API error';
-                            lastGroqError = new Error(`Groq (${model}): ${errMsg}`);
-                            console.warn(`Groq model ${model} error:`, data.error);
-                            const waitMatch = errMsg.match(/try again in ([\d\.]+)s/i);
-                            if (waitMatch && !errMsg.includes('TPD')) {
-                                const w = Math.min(Math.ceil(parseFloat(waitMatch[1])) + 2, 45);
-                                if (shortestWaitSec === null || w < shortestWaitSec) shortestWaitSec = w;
+                            const info = parseGroqRateLimitInfo(errMsg, model);
+                            appendJobLog(`ERR: Groq ${model} [${info.limitType}] ${info.used !== null ? info.used + '/' + info.limit : ''} wait=${info.waitText}`);
+                            lastGroqError = new Error(info.summary);
+                            lastGroqError.rateInfo = info;
+                            if (!bestRateInfo || (info.waitSec && (!bestRateInfo.waitSec || info.waitSec < bestRateInfo.waitSec))) {
+                                bestRateInfo = info;
                             }
-                            // Immediately rotate to next Groq model (separate TPM bucket) instead of stalling 52s
+                            window.renderAiTelemetry({
+                                provider: 'Groq',
+                                model,
+                                limitType: info.limitType,
+                                used: info.used,
+                                limit: info.limit,
+                                waitText: info.waitText,
+                                retryAt: info.retryAt
+                            });
+                            console.warn(`Groq model ${model} error:`, data.error);
+                            if (!info.isTPD) {
+                                allTPD = false;
+                                if (info.waitSec !== null) {
+                                    const w = Math.min(info.waitSec + 2, 45);
+                                    if (shortestTpmWaitSec === null || w < shortestTpmWaitSec) shortestTpmWaitSec = w;
+                                }
+                            }
+                            // Immediately rotate to next Groq model (separate TPM/TPD bucket) instead of stalling
                             continue;
                         }
                     } catch (e) {
                         clearTimeout(timeoutId);
+                        allTPD = false;
                         const msg = (e.name === 'AbortError') ? `Groq (${model}) request timed out after ${Math.round(timeoutMs/1000)}s` : e.message;
                         lastGroqError = new Error(msg);
                         console.warn(`Groq model ${model} exception:`, e);
                         continue;
                     }
                 }
-                // Only pause if ALL Groq models were rate-limited on pass 0
-                if (pass === 0 && shortestWaitSec !== null) {
+                // Only pause if ALL Groq models were TPM-limited (never sleep for TPD — surface exact TPD wait immediately)
+                if (pass === 0 && !allTPD && shortestTpmWaitSec !== null) {
+                    const retryAt = formatRetryAtTime(shortestTpmWaitSec);
+                    window.renderAiTelemetry({ waitText: `Waiting ${shortestTpmWaitSec}s (TPM)`, retryAt });
                     if (window.updateAiStatus) {
                         window.updateAiStatus(
-                            `⏳ All Groq buckets busy — waiting ${shortestWaitSec}s...`,
-                            `Pausing ${shortestWaitSec}s for fastest Groq token bucket reset, then automatically resuming...`
+                            `⏳ All Groq TPM buckets busy — waiting ${shortestTpmWaitSec}s...`,
+                            `Pausing ${shortestTpmWaitSec}s (until ${retryAt}) for fastest Groq token bucket reset, then automatically resuming...`
                         );
                     }
-                    await new Promise(r => setTimeout(r, shortestWaitSec * 1000));
+                    await new Promise(r => setTimeout(r, shortestTpmWaitSec * 1000));
                 } else {
                     break;
                 }
+            }
+            if (bestRateInfo) {
+                const err = new Error(bestRateInfo.summary);
+                err.rateInfo = bestRateInfo;
+                throw err;
             }
             throw (lastGroqError || new Error('All Groq models failed to return content.'));
         }
 
 
         async function callGeminiWithFailover(apiKey, prompt) {
-            const keys = [apiKey, ...NAIL_GEMINI_KEYS].filter((k, i, a) => k && !k.startsWith('gsk_') && a.indexOf(k) === i);
+            const keys = [apiKey].filter((k, i, a) => k && k.startsWith('AIza') && a.indexOf(k) === i);
+            if (!keys.length) {
+                throw new Error('No valid Gemini API key configured.');
+            }
             let lastErr = null;
             for (const key of keys) {
                 for (const model of GEMINI_MODELS) {
                     try {
+                        window.renderAiTelemetry({ provider: 'Gemini', model });
                         const resp = await fetch('https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + key, {
                             method: 'POST',
                             headers: { 'Content-Type': 'application/json' },
@@ -1053,45 +1532,59 @@ ${itemsHtml}
                         if (!resp.ok) { lastErr = new Error('Gemini ' + model + ' HTTP ' + resp.status); continue; }
                         const data = await resp.json();
                         const text = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts && data.candidates[0].content.parts.map(x => x.text || '').join('');
-                        if (text) return text;
+                        if (text) {
+                            window.renderAiTelemetry({ provider: 'Gemini', model, waitText: 'OK', retryAt: '' });
+                            return text;
+                        }
                         lastErr = new Error('Gemini ' + model + ' returned empty text');
                     } catch (e) { lastErr = e; }
                 }
             }
-            throw lastErr || new Error('All Gemini keys/models failed');
+            throw lastErr || new Error('All Gemini models failed');
         }
 
-        async function callAIProvider(apiKey, prompt, maxTokensOverride = null) {
+        async function callAIProvider(apiKey, prompt, maxTokensOverride = null, startModelIndex = 0) {
             const activeKey = apiKey || localStorage.getItem('geminiApiKey') || DEFAULT_API_KEY;
             const isGroq = activeKey.startsWith('gsk_');
+            const backupKey = getValidBackupKey();
 
             if (isGroq) {
-                // Primary: Groq -> Fallback: Gemini
+                // Primary: Groq. NEVER mask Groq rate limits with expired/missing Gemini 401!
+                // Fail over ONLY to a user-saved valid backup key (Gemini AIza... or 2nd Groq gsk_...).
                 try {
-                    return await callGroqProvider(activeKey, prompt, maxTokensOverride);
+                    return await callGroqProvider(activeKey, prompt, maxTokensOverride, 60000, startModelIndex);
                 } catch (groqErr) {
-                    console.warn('Groq models unavailable, smoothly failing over to Google Gemini Flash AI...', groqErr);
-                    if (window.updateAiStatus) {
-                        window.updateAiStatus(
-                            '⚡ Groq busy, failing over to Google Gemini...',
-                            'Groq error: ' + (groqErr.message || 'Busy') + '. Seamlessly generating with Gemini Flash Lite...'
-                        );
+                    if (backupKey && backupKey !== activeKey) {
+                        if (backupKey.startsWith('AIza')) {
+                            appendJobLog('FAILOVER: Groq exhausted -> Backup Gemini key');
+                            if (window.updateAiStatus) {
+                                window.updateAiStatus('⚡ Groq exhausted — failing over to Backup Gemini key...', groqErr.message || '');
+                            }
+                            return await callGeminiWithFailover(backupKey, prompt);
+                        } else if (backupKey.startsWith('gsk_')) {
+                            appendJobLog('FAILOVER: Primary Groq exhausted -> 2nd Groq backup key');
+                            if (window.updateAiStatus) {
+                                window.updateAiStatus('⚡ Primary Groq exhausted — switching to 2nd Groq Backup Key...', groqErr.message || '');
+                            }
+                            return await callGroqProvider(backupKey, prompt, maxTokensOverride, 60000, 0);
+                        }
                     }
-                    return await callGeminiWithFailover(NAIL_GEMINI_KEYS[0], prompt);
+                    // Surface the exact Groq error (limitType, used/limit, exact wait time) — NO Gemini 401!
+                    throw groqErr;
                 }
             } else {
-                // Primary: Gemini -> Fallback: Groq
+                // Primary: Gemini -> Fallback: Backup key (or Groq if configured)
                 try {
                     return await callGeminiWithFailover(activeKey, prompt);
                 } catch (geminiErr) {
-                    console.warn('Gemini models unavailable, smoothly failing over to Groq AI engine...', geminiErr);
-                    if (window.updateAiStatus) {
-                        window.updateAiStatus(
-                            '🌟 Gemini busy, failing over to Groq AI...',
-                            'Gemini error: ' + (geminiErr.message || 'High Demand') + '. Seamlessly generating with Groq (qwen/qwen3.8-27b)...'
-                        );
+                    if (backupKey && backupKey.startsWith('gsk_')) {
+                        appendJobLog('FAILOVER: Gemini busy -> Backup Groq key');
+                        if (window.updateAiStatus) {
+                            window.updateAiStatus('🌟 Gemini busy — failing over to Backup Groq key...', geminiErr.message || '');
+                        }
+                        return await callGroqProvider(backupKey, prompt, maxTokensOverride, 60000, startModelIndex);
                     }
-                    return await callGroqProvider(DEFAULT_GROQ_KEY, prompt, maxTokensOverride);
+                    throw geminiErr;
                 }
             }
         }
@@ -1198,6 +1691,7 @@ ${itemsHtml}
                     uploadedImages = [...uploadedImages, ...newImages];
                     window.uploadedImages = uploadedImages;
                     displayImages();
+                    saveActiveJobToIDB({ status: 'images_ready' });
                 }
             } catch (err) {
                 console.error('Error processing image files:', err);
@@ -1421,7 +1915,7 @@ ${itemsHtml}
                 if (currentMode === 'single') {
                     // MODE 2: In-Depth Single Recipe Prompt
                     prompt = `You are a world-class professional Executive Chef, Recipe Developer, and Food Blogger writing for 'Cozy Plate Recipes' (https://recipes.bilalmania.com).
-STRICT NO-ALCOHOL RULE: Never include wine, champagne, bourbon, brandy, Grand Marnier, beer, or any alcohol as an ingredient, suggested addition, or deglazing liquid. Deglaze with broth or lemon juice only. STRICT KEYWORD FIDELITY: Every recipe block must match the keyword exactly (e.g. Brussels Sprout Chips = crispy leaves/chips only, never halved roasted sprouts; Chicken Tortilla Soup = hot soup with BOTH chicken and tortilla strips/chips in every block). Never use generic filler like 'pantry staples' or 'main ingredient'. CLOSING SECTIONS RULE: Closing/takeaway and FAQ sections must be about the article keyword topic only — never party hosting, charcuterie, grazing stations, finger food, or cocktail content unless the keyword itself is about parties. Never write the words wine/champagne/beer at all, not even 'wine substitute' — write 'extra broth' instead.
+STRICT NO-ALCOHOL RULE: Never include wine, champagne, bourbon, brandy, Grand Marnier, beer, liqueur, cocktail, or any alcohol as an ingredient, suggested addition, or deglazing liquid. Deglaze with broth or lemon juice only. NEVER mention the word "alcohol" or any alcoholic drink name at all — not even to say "no alcohol needed", "alcohol-free", "without wine", or "wine substitute"; simply write "extra broth" or "fresh lemon juice". STRICT KEYWORD FIDELITY: Every recipe block must match the keyword exactly (e.g. Brussels Sprout Chips = crispy leaves/chips only, never halved roasted sprouts; Chicken Tortilla Soup = hot soup with BOTH chicken and tortilla strips/chips in every block). Never use generic filler like 'pantry staples' or 'main ingredient'. CLOSING SECTIONS RULE: Closing/takeaway and FAQ sections must be about the article keyword topic only — never party hosting, charcuterie, grazing stations, finger food, or cocktail content unless the keyword itself is about parties.
 
 Write a definitive, in-depth, master recipe guide for: '${title}'.
 Target Audience: Home cooks and passionate foodies seeking a foolproof, restaurant-quality meal.
@@ -1501,7 +1995,7 @@ IMPORTANT:
                 } else {
                     // MODE 1: Viral Roundup / Listicle Prompt (Existing)
                     prompt = `You are a world-class professional Chef, Recipe Developer, and Food Blogger writing for Pinterest viral pins and Google SEO dominance on 'Cozy Plate Recipes' (https://recipes.bilalmania.com).
-STRICT NO-ALCOHOL RULE: Never include wine, champagne, bourbon, brandy, Grand Marnier, beer, or any alcohol as an ingredient, suggested addition, or deglazing liquid. Deglaze with broth or lemon juice only. STRICT KEYWORD FIDELITY: Every recipe block must match the keyword exactly (e.g. Brussels Sprout Chips = crispy leaves/chips only, never halved roasted sprouts; Chicken Tortilla Soup = hot soup with BOTH chicken and tortilla strips/chips in every block). Never use generic filler like 'pantry staples' or 'main ingredient'. CLOSING SECTIONS RULE: Closing/takeaway and FAQ sections must be about the article keyword topic only — never party hosting, charcuterie, grazing stations, finger food, or cocktail content unless the keyword itself is about parties. Never write the words wine/champagne/beer at all, not even 'wine substitute' — write 'extra broth' instead.
+STRICT NO-ALCOHOL RULE: Never include wine, champagne, bourbon, brandy, Grand Marnier, beer, liqueur, cocktail, or any alcohol as an ingredient, suggested addition, or deglazing liquid. Deglaze with broth or lemon juice only. NEVER mention the word "alcohol" or any alcoholic drink name at all — not even to say "no alcohol needed", "alcohol-free", "without wine", or "wine substitute"; simply write "extra broth" or "fresh lemon juice". STRICT KEYWORD FIDELITY: Every recipe block must match the keyword exactly (e.g. Brussels Sprout Chips = crispy leaves/chips only, never halved roasted sprouts; Chicken Tortilla Soup = hot soup with BOTH chicken and tortilla strips/chips in every block). Never use generic filler like 'pantry staples' or 'main ingredient'. CLOSING SECTIONS RULE: Closing/takeaway and FAQ sections must be about the article keyword topic only — never party hosting, charcuterie, grazing stations, finger food, or cocktail content unless the keyword itself is about parties.
 
 Write a comprehensive, top-notch, 100% topic-tailored 2026 Recipe master article.
 
@@ -1601,8 +2095,8 @@ SERVING_NOTES: (1-2 sentences on serving pairings or storage)
 [RECIPE_END]`;
                     }
 
-                    // Helper to request a recipe batch with validation & 1-shot retry (never emits placeholders)
-                    async function fetchBatchRecipesWithRetry(batchImgs, bIndex, totalB, startIdx) {
+                    // Helper to request a recipe batch with validation & up to 3 retries with model rotation (never emits placeholders)
+                    async function fetchBatchRecipesWithRetry(batchImgs, bIndex, totalB, startIdx, baseModelIdx = 0) {
                         const batchList = batchImgs.map((img, i) => {
                             const actualNum = startIdx + i + 1;
                             const cleanName = img.name.replace(/[-_]/g, ' ').replace(/\.[^/.]+$/, '').trim();
@@ -1610,7 +2104,7 @@ SERVING_NOTES: (1-2 sentences on serving pairings or storage)
                         }).join('\n');
 
                         const batchPrompt = `You are a professional Chef writing for 'Cozy Plate Recipes' (${keyword}).
-STRICT NO-ALCOHOL RULE: Never include wine, champagne, bourbon, brandy, Grand Marnier, beer, or any alcohol as an ingredient, suggested addition, or deglazing liquid. Deglaze with broth or lemon juice only. STRICT KEYWORD FIDELITY: Every recipe block must match the keyword exactly (e.g. Brussels Sprout Chips = crispy leaves/chips only, never halved roasted sprouts; Chicken Tortilla Soup = hot soup with BOTH chicken and tortilla strips/chips in every block). Never use generic filler like 'pantry staples' or 'main ingredient'. CLOSING SECTIONS RULE: Closing/takeaway and FAQ sections must be about the article keyword topic only — never party hosting, charcuterie, grazing stations, finger food, or cocktail content unless the keyword itself is about parties. Never write the words wine/champagne/beer at all, not even 'wine substitute' — write 'extra broth' instead.
+STRICT NO-ALCOHOL RULE: Never include wine, champagne, bourbon, brandy, Grand Marnier, beer, liqueur, cocktail, or any alcohol as an ingredient, suggested addition, or deglazing liquid. Deglaze with broth or lemon juice only. NEVER mention the word "alcohol" or any alcoholic drink name at all — not even to say "no alcohol needed", "alcohol-free", "without wine", or "wine substitute"; simply write "extra broth" or "fresh lemon juice". STRICT KEYWORD FIDELITY: Every recipe block must match the keyword exactly (e.g. Brussels Sprout Chips = crispy leaves/chips only, never halved roasted sprouts; Chicken Tortilla Soup = hot soup with BOTH chicken and tortilla strips/chips in every block). Never use generic filler like 'pantry staples' or 'main ingredient'. CLOSING SECTIONS RULE: Closing/takeaway and FAQ sections must be about the article keyword topic only — never party hosting, charcuterie, grazing stations, finger food, or cocktail content unless the keyword itself is about parties.
 
 Article: '${title}' (${category}).
 Write full recipe cards ONLY for these ${batchImgs.length} dishes in order:
@@ -1620,60 +2114,148 @@ ${getRecipeBlockFormatInstructions(batchImgs.length)}
 
 RULES: Output ONLY the ${batchImgs.length} [RECIPE_START]...[RECIPE_END] blocks. Specific to ${keyword} only. No markdown (** or ##) inside fields.`;
 
-                        let textResp = '';
+                        let bestResp = '';
+                        let bestCount = 0;
                         let lastErr = null;
-                        try {
-                            textResp = await callAIProvider(apiKey, batchPrompt, 900);
-                        } catch (e) {
-                            lastErr = e;
-                            console.warn('Batch ' + (bIndex + 1) + ' first attempt error:', e);
-                        }
+                        const MAX_BATCH_ATTEMPTS = 3;
 
-                        let blockCount = countRecipeStartBlocks(textResp);
-
-                        // If truncated or short, retry once
-                        if (blockCount < batchImgs.length) {
-                            console.warn(`Batch ${bIndex + 1} returned ${blockCount}/${batchImgs.length} blocks. Retrying batch...`);
-                            if (aiStatusBox) {
-                                aiStatusBox.innerHTML = `<div class="p-3 bg-amber-50 rounded-lg border border-amber-200 text-sm text-amber-800 flex items-center gap-2"><div class="loading-spinner inline-block" style="width:16px;height:16px;border-width:2px;"></div> Batch ${bIndex + 1}/${totalB} returned ${blockCount}/${batchImgs.length} recipes. Retrying...</div>`;
-                            }
-                            await new Promise(r => setTimeout(r, 3000));
-                            try {
-                                const retryResp = await callAIProvider(apiKey, batchPrompt, 900);
-                                const retryCount = countRecipeStartBlocks(retryResp);
-                                if (retryCount > blockCount) {
-                                    textResp = retryResp;
-                                    blockCount = retryCount;
+                        for (let attempt = 0; attempt < MAX_BATCH_ATTEMPTS; attempt++) {
+                            if (attempt > 0) {
+                                console.warn(`Batch ${bIndex + 1}/${totalB} attempt ${attempt + 1}/${MAX_BATCH_ATTEMPTS} (prev blocks: ${bestCount}/${batchImgs.length})...`);
+                                if (aiStatusBox) {
+                                    aiStatusBox.innerHTML = `<div class="p-3 bg-amber-50 rounded-lg border border-amber-200 text-sm text-amber-800 flex items-center gap-2"><div class="loading-spinner inline-block" style="width:16px;height:16px;border-width:2px;"></div> Batch ${bIndex + 1}/${totalB} retry ${attempt + 1}/${MAX_BATCH_ATTEMPTS} (rotating model, keeping previous batches)...</div>`;
                                 }
-                            } catch (e2) {
-                                lastErr = e2;
-                                console.warn('Batch ' + (bIndex + 1) + ' retry error:', e2);
+                                await new Promise(r => setTimeout(r, 2500));
+                            }
+                            try {
+                                const respText = await callAIProvider(apiKey, batchPrompt, 3200, (baseModelIdx + attempt) % 5);
+                                const cnt = countRecipeStartBlocks(respText);
+                                if (cnt > bestCount) {
+                                    bestResp = respText;
+                                    bestCount = cnt;
+                                }
+                                if (bestCount >= batchImgs.length) break;
+                            } catch (e) {
+                                lastErr = e;
+                                console.warn(`Batch ${bIndex + 1} attempt ${attempt + 1} error:`, e);
+                                // If TPD exhausted across all Groq models, stop retrying immediately so we don't burn quota
+                                if (e && e.rateInfo && e.rateInfo.isTPD) break;
                             }
                         }
 
-                        // Final check: Fail-stop if incomplete. Zero tolerance for placeholder/generic recipes.
-                        if (blockCount < batchImgs.length) {
-                            const missing = batchImgs.length - blockCount;
+                        // Truncated 2-recipe batch fallback: automatically split into 1+1 single-recipe calls with max_tokens=4096!
+                        if (bestCount < batchImgs.length && batchImgs.length > 1 && !(lastErr && lastErr.rateInfo && lastErr.rateInfo.isTPD)) {
+                            appendJobLog(`Batch ${bIndex + 1}/${totalB}: splitting 2-block batch into 1+1 single calls (max_tokens=4096)`);
+                            const splitBlocks = [];
+                            for (let sIdx = 0; sIdx < batchImgs.length; sIdx++) {
+                                const oneImg = batchImgs[sIdx];
+                                const dishN = startIdx + sIdx + 1;
+                                const cleanN = oneImg.name.replace(/[-_]/g, ' ').replace(/\.[^/.]+$/, '').trim();
+                                const onePrompt = `You are a professional Chef writing for 'Cozy Plate Recipes' (${keyword}).
+STRICT NO-ALCOHOL RULE: Never include or mention alcohol, wine, champagne, beer, liqueur, or cocktails anywhere — not even "no alcohol needed". Never use filler like "pantry staples" or "main ingredient".
+Article: '${title}' (${category}).
+Write 1 complete recipe card ONLY for:
+${dishN}. ${cleanN} (Filename: ${oneImg.name})
+
+${getRecipeBlockFormatInstructions(1)}
+
+RULES: Output ONLY 1 [RECIPE_START]...[RECIPE_END] block. No markdown (** or ##) inside fields.`;
+                                try {
+                                    const oneResp = await callAIProvider(apiKey, onePrompt, 4096, (baseModelIdx + sIdx) % 5);
+                                    const mOne = oneResp && oneResp.match(/\[RECIPE_START\][\s\S]*?\[RECIPE_END\]/i);
+                                    if (mOne) splitBlocks.push(mOne[0]);
+                                } catch (splitErr) {
+                                    lastErr = splitErr;
+                                    if (splitErr && splitErr.rateInfo && splitErr.rateInfo.isTPD) break;
+                                }
+                            }
+                            if (splitBlocks.length === batchImgs.length) {
+                                bestResp = splitBlocks.join('\n\n');
+                                bestCount = splitBlocks.length;
+                                appendJobLog(`Batch ${bIndex + 1}/${totalB}: 1+1 split SUCCEEDED (${bestCount}/${batchImgs.length})`);
+                            }
+                        }
+
+                        // Final check: Fail-stop if incomplete. Completed earlier batches stay saved in localStorage + IndexedDB!
+                        if (bestCount < batchImgs.length) {
+                            const missing = batchImgs.length - bestCount;
                             const detail = lastErr && lastErr.message ? ` (${lastErr.message})` : '';
-                            const errMsg = `Batch ${bIndex + 1}/${totalB} incomplete! Expected ${batchImgs.length} recipe blocks but received ${blockCount} (${missing} missing)${detail}. Generation stopped to prevent publishing incomplete or placeholder recipes. Please re-generate.`;
+                            const errMsg = `Batch ${bIndex + 1}/${totalB} incomplete! Expected ${batchImgs.length} recipe blocks but received ${bestCount} (${missing} missing)${detail}. Completed batches are saved — click Resume Generation to continue from Batch ${bIndex + 1}.`;
+                            appendJobLog(`FAILED Batch ${bIndex + 1}/${totalB}: ${detail || 'incomplete'}`);
                             console.error(errMsg);
                             if (aiStatusBox) {
                                 aiStatusBox.innerHTML = `<div class="p-3 bg-red-50 rounded-lg border border-red-200 text-sm text-red-800 font-semibold">❌ ${errMsg}</div>`;
                             }
-                            throw new Error(errMsg);
+                            const outErr = new Error(errMsg);
+                            if (lastErr && lastErr.rateInfo) outErr.rateInfo = lastErr.rateInfo;
+                            throw outErr;
                         }
 
-                        return textResp;
+                        return bestResp;
                     }
 
-                    // Step 0: Lightweight Intro + Takeaways + FAQs + Conclusion (~550 tokens)
-                    if (aiStatusBox) {
-                        aiStatusBox.innerHTML = `<div class="p-3 bg-amber-50 rounded-lg border border-amber-200 text-sm text-amber-800 flex items-center gap-2"><div class="loading-spinner inline-block" style="width:16px;height:16px;border-width:2px;"></div> Writing article intro, culinary takeaways & FAQs...</div>`;
+                    // Helper to auto-regenerate a single offending recipe block when a banned alcohol word is found
+                    async function regenerateSingleCleanBlock(imgObj, blockNum, badWord, baseModelIdx = 0) {
+                        const cleanName = imgObj.name.replace(/[-_]/g, ' ').replace(/\.[^/.]+$/, '').trim();
+                        const strictPrompt = `You are a professional Chef writing for 'Cozy Plate Recipes' (${keyword}).
+CRITICAL REWRITE RULE: The previous draft accidentally contained the forbidden word "${badWord}".
+You MUST write a 100% clean, family-friendly recipe card that NEVER contains the word "alcohol", "wine", "champagne", "beer", "liqueur", "brandy", "bourbon", "rum", "vodka", "cocktail", "margarita", "cider", "mirin", "sake", or "${badWord}" ANYWHERE — not even in a negative phrase like "no alcohol needed" or "alcohol-free". Use broth, stock, lemon juice, or apple juice without ever mentioning alcohol.
+
+Article: '${title}' (${category}).
+Write 1 full recipe card ONLY for this dish:
+${blockNum}. ${cleanName} (Filename: ${imgObj.name})
+
+${getRecipeBlockFormatInstructions(1)}
+
+RULES: Output ONLY 1 [RECIPE_START]...[RECIPE_END] block. No markdown (** or ##) inside fields.`;
+                        return await callAIProvider(apiKey, strictPrompt, 1800, baseModelIdx);
                     }
-                    const metaPrompt = `Write the intro, 5 takeaways, 4 FAQs, and conclusion for a recipe roundup on 'Cozy Plate Recipes':
+
+                    // Load resume cache keyed by slug + image count
+                    const batchCacheState = loadBatchCache(slug, uploadedImages.length);
+                    const cacheKey = batchCacheState.key;
+                    const cacheData = batchCacheState.data;
+                    const cachedBatchCount = Object.keys(cacheData.batches).filter(k => {
+                        const bi = parseInt(k, 10);
+                        const s = bi * BATCH_SIZE;
+                        const expected = Math.min(BATCH_SIZE, uploadedImages.length - s);
+                        return expected > 0 && countRecipeStartBlocks(cacheData.batches[k]) >= expected;
+                    }).length;
+                    const remainingBatchesCount = totalBatches - cachedBatchCount;
+                    const needMeta = !(cacheData.metaText && cacheData.metaText.includes('[TAKEAWAYS_START]'));
+
+                    // Reset banned-word banner
+                    const flagBanner = document.getElementById('bannedWordFlagBanner');
+                    if (flagBanner) { flagBanner.classList.add('hidden'); flagBanner.innerHTML = ''; }
+
+                    // Pre-flight Groq quota check BEFORE Batch 1
+                    let startModelIdx = 0;
+                    const effectiveKey = apiKey || localStorage.getItem('geminiApiKey') || DEFAULT_API_KEY;
+                    if (effectiveKey && effectiveKey.startsWith('gsk_') && (remainingBatchesCount > 0 || needMeta)) {
+                        if (aiStatusBox) {
+                            aiStatusBox.innerHTML = `<div class="p-3 bg-purple-50 rounded-lg border border-purple-200 text-sm text-purple-800 flex items-center gap-2"><div class="loading-spinner inline-block" style="width:16px;height:16px;border-width:2px;"></div> Checking Groq daily quota before starting (${remainingBatchesCount} batch(es) left, ${cachedBatchCount} cached)...</div>`;
+                        }
+                        const preflight = await preflightGroqQuotaCheck(effectiveKey, remainingBatchesCount, needMeta);
+                        if (!preflight.ok) {
+                            throw new Error(preflight.reason);
+                        }
+                        startModelIdx = preflight.startModelIndex || 0;
+                    }
+
+                    // Step 0: Lightweight Intro + Takeaways + FAQs + Conclusion (reused from cache if present)
+                    let metaText = '';
+                    if (!needMeta) {
+                        metaText = cacheData.metaText;
+                        window.renderAiTelemetry({ batchInfo: `Intro cached | ${cachedBatchCount}/${totalBatches} batches cached` });
+                    } else {
+                        if (aiStatusBox) {
+                            aiStatusBox.innerHTML = `<div class="p-3 bg-amber-50 rounded-lg border border-amber-200 text-sm text-amber-800 flex items-center gap-2"><div class="loading-spinner inline-block" style="width:16px;height:16px;border-width:2px;"></div> Writing article intro, culinary takeaways & FAQs...</div>`;
+                        }
+                        const metaPrompt = `Write the intro, 5 takeaways, 4 FAQs, and conclusion for a recipe roundup on 'Cozy Plate Recipes':
 Title: ${title}
 Focus Keyword: ${keyword}
 Context: ${seoDescriptionInput || 'Delicious home-cooked recipe guide'}
+STRICT RULE: Never mention alcohol, wine, champagne, beer, or cocktails anywhere — not even to say "no alcohol needed". Keep all takeaways and FAQs strictly about ${keyword}.
 
 Output in this EXACT format (no markdown ** or ##):
 INTRO: (3-4 engaging sentences naturally using ${keyword} and ending with a reader question)
@@ -1695,26 +2277,119 @@ Q: Are there vegetarian or allergy-friendly swaps? | A: (2-sentence answer)
 
 CONCLUSION: (2-3 inviting sentences encouraging readers to save pins to Pinterest)`;
 
-                    let metaText = await callAIProvider(apiKey, metaPrompt, 800);
-                    metaText = metaText.replace(/^INTRO:\s*/im, '').replace(/^CONCLUSION:\s*/im, '');
+                        metaText = await callAIProvider(apiKey, metaPrompt, 1200, startModelIdx);
+                        metaText = metaText.replace(/^INTRO:\s*/im, '').replace(/^CONCLUSION:\s*/im, '');
+                        cacheData.metaText = metaText;
+                        saveBatchCache(cacheKey, cacheData);
+                    }
 
-                    // Run all recipe batches (1..totalBatches)
-                    let allRecipeBlocksText = '';
+                    // Run all recipe batches (1..totalBatches), reusing completed cached batches!
+                    const batchTextsArray = [];
                     for (let b = 0; b < totalBatches; b++) {
                         const start = b * BATCH_SIZE;
                         const end = Math.min(start + BATCH_SIZE, uploadedImages.length);
                         const batchImages = uploadedImages.slice(start, end);
+                        const existingBatch = cacheData.batches[String(b)];
 
-                        if (aiStatusBox) {
-                            aiStatusBox.innerHTML = `<div class="p-3 bg-amber-50 rounded-lg border border-amber-200 text-sm text-amber-800 flex items-center gap-2"><div class="loading-spinner inline-block" style="width:16px;height:16px;border-width:2px;"></div> Generating Part ${b + 1}/${totalBatches} (Recipes ${start + 1}–${end} of ${uploadedImages.length})...</div>`;
+                        if (existingBatch && countRecipeStartBlocks(existingBatch) >= batchImages.length) {
+                            window.renderAiTelemetry({ batchInfo: `${b + 1}/${totalBatches} (Reused from cache)` });
+                            batchTextsArray.push(existingBatch.trim());
+                            continue;
                         }
 
-                        await new Promise(r => setTimeout(r, 4000));
-                        const batchText = await fetchBatchRecipesWithRetry(batchImages, b, totalBatches, start);
+                        window.renderAiTelemetry({ batchInfo: `${b + 1}/${totalBatches} (Recipes ${start + 1}–${end})` });
+                        if (aiStatusBox) {
+                            aiStatusBox.innerHTML = `<div class="p-3 bg-amber-50 rounded-lg border border-amber-200 text-sm text-amber-800 flex items-center gap-2"><div class="loading-spinner inline-block" style="width:16px;height:16px;border-width:2px;"></div> Generating Part ${b + 1}/${totalBatches} (Recipes ${start + 1}–${end} of ${uploadedImages.length})... ${cachedBatchCount > 0 ? `[Resumed — ${cachedBatchCount} cached]` : ''}</div>`;
+                        }
+
+                        // Proactively rotate across the 3 fast non-reasoning Groq models BEFORE hitting 429!
+                        const proactiveModelIdx = (startModelIdx + b) % 3;
+                        await new Promise(r => setTimeout(r, 2000));
+                        const batchText = await fetchBatchRecipesWithRetry(batchImages, b, totalBatches, start, proactiveModelIdx);
                         if (batchText && batchText.includes('[RECIPE_START]')) {
-                            allRecipeBlocksText += (allRecipeBlocksText ? '\n\n' : '') + batchText.trim();
+                            cacheData.batches[String(b)] = batchText.trim();
+                            cacheData.models[String(b)] = window.aiQuotaState.model || '';
+                            saveBatchCache(cacheKey, cacheData);
+                            saveActiveJobToIDB({ status: 'in_progress' });
+                            batchTextsArray.push(batchText.trim());
                         }
                     }
+
+                    // Post-generation Content Validation + Auto-Fix per block (banned alcohol words, filler phrases, truncation — max 3 retries/block)
+                    const flaggedBlocks = [];
+                    let totalBannedCount = 0;
+                    let totalFillerCount = 0;
+                    for (let b = 0; b < batchTextsArray.length; b++) {
+                        const start = b * BATCH_SIZE;
+                        const end = Math.min(start + BATCH_SIZE, uploadedImages.length);
+                        const batchImages = uploadedImages.slice(start, end);
+                        const rawBlocks = batchTextsArray[b].match(/\[RECIPE_START\][\s\S]*?\[RECIPE_END\]/gi) || [];
+                        let batchModified = false;
+
+                        for (let j = 0; j < rawBlocks.length; j++) {
+                            let blk = rawBlocks[j];
+                            const dishNum = start + j + 1;
+                            const getViolation = (t) => {
+                                const bw = findBannedAlcoholWord(t);
+                                if (bw) return { type: 'banned', detail: bw };
+                                const fp = findFillerPhrase(t);
+                                if (fp) return { type: 'filler', detail: fp };
+                                const inc = checkBlockCompleteness(t);
+                                if (inc) return { type: 'incomplete', detail: inc };
+                                return null;
+                            };
+                            let v = getViolation(blk);
+                            if (v && batchImages[j]) {
+                                appendJobLog(`Block #${dishNum} validation failed (${v.type}: "${v.detail}") — auto-rewriting single block...`);
+                                for (let retry = 1; retry <= 3 && v; retry++) {
+                                    if (aiStatusBox) {
+                                        aiStatusBox.innerHTML = `<div class="p-3 bg-amber-50 rounded-lg border border-amber-200 text-sm text-amber-800 flex items-center gap-2"><div class="loading-spinner inline-block" style="width:16px;height:16px;border-width:2px;"></div> Validation fix (${v.type}: "${v.detail}") in Block #${dishNum} — auto-rewriting (${retry}/3)...</div>`;
+                                    }
+                                    try {
+                                        const fixedResp = await regenerateSingleCleanBlock(batchImages[j], dishNum, v.detail, (startModelIdx + retry) % 5);
+                                        const fixedMatch = fixedResp && fixedResp.match(/\[RECIPE_START\][\s\S]*?\[RECIPE_END\]/i);
+                                        if (fixedMatch) {
+                                            blk = fixedMatch[0];
+                                            rawBlocks[j] = blk;
+                                            batchModified = true;
+                                            v = getViolation(blk);
+                                        }
+                                    } catch (fixErr) {
+                                        appendJobLog(`Block #${dishNum} rewrite retry ${retry} error: ${fixErr.message}`);
+                                        break;
+                                    }
+                                }
+                                if (v) {
+                                    if (v.type === 'banned') totalBannedCount++;
+                                    if (v.type === 'filler') totalFillerCount++;
+                                    flaggedBlocks.push({ blockNum: dishNum, word: `${v.type}: ${v.detail}` });
+                                } else {
+                                    appendJobLog(`Block #${dishNum} auto-fixed cleanly!`);
+                                }
+                            }
+                        }
+
+                        if (batchModified) {
+                            batchTextsArray[b] = rawBlocks.join('\n\n');
+                            cacheData.batches[String(b)] = batchTextsArray[b];
+                            saveBatchCache(cacheKey, cacheData);
+                        }
+                    }
+
+                    // Also scan metaText for banned words / filler
+                    const metaBadWord = findBannedAlcoholWord(metaText);
+                    if (metaBadWord) { totalBannedCount++; flaggedBlocks.push({ blockNum: 'Intro/FAQ', word: `banned: ${metaBadWord}` }); }
+                    const metaFiller = findFillerPhrase(metaText);
+                    if (metaFiller) { totalFillerCount++; flaggedBlocks.push({ blockNum: 'Intro/FAQ', word: `filler: ${metaFiller}` }); }
+
+                    window.lastValidationSummary = { flaggedBlocks, totalBannedCount, totalFillerCount };
+                    if (flaggedBlocks.length > 0 && flagBanner) {
+                        const listStr = flaggedBlocks.map(f => `Block #${f.blockNum} (${f.word})`).join(', ');
+                        flagBanner.innerHTML = `⚠️ <strong>Content Validation Flagged:</strong> ${listStr} still failed after 3 auto-rewrites. Edit the flagged block below before publishing — the rest of your article is intact!`;
+                        flagBanner.classList.remove('hidden');
+                    }
+
+                    let allRecipeBlocksText = batchTextsArray.join('\n\n');
 
                     // Stitch all recipe blocks into metaText right before [TAKEAWAYS_START]
                     const takeawayIdx = metaText.indexOf('[TAKEAWAYS_START]');
@@ -1749,6 +2424,30 @@ CONCLUSION: (2-3 inviting sentences encouraging readers to save pins to Pinteres
                 const uploadCount = uploadedImages.length;
                 const wordCount = (generatedArticle.htmlContent || '').replace(/<[^>]*>/g, ' ').split(/\s+/).filter(Boolean).length;
 
+                // Pre-Publish Validation Checklist (Counts ✓, Banned Words 0 ✓, Filler 0 ✓, Continuous Numbering 1..N ✓)
+                const countsMatch = (uploadCount === genBlocksCount && genBlocksCount === inPageImgCount);
+                const valSum = window.lastValidationSummary || { flaggedBlocks: [], totalBannedCount: 0, totalFillerCount: 0 };
+                const numberingOk = (genBlocksCount === uploadCount);
+                const allChecksPass = countsMatch && valSum.totalBannedCount === 0 && valSum.totalFillerCount === 0 && numberingOk;
+
+                const chkBox = document.getElementById('publishChecklistBox');
+                if (chkBox) {
+                    chkBox.className = allChecksPass
+                        ? 'mt-2 p-3 rounded-lg bg-emerald-50 border border-emerald-300 text-xs text-emerald-900 font-semibold'
+                        : 'mt-2 p-3 rounded-lg bg-amber-50 border-2 border-amber-400 text-xs text-amber-950 font-semibold';
+                    chkBox.innerHTML = `📋 <strong>Pre-Publish Validation:</strong> `
+                        + `${countsMatch ? '✅' : '❌'} Counts (${uploadCount}/${genBlocksCount}/${inPageImgCount}) &nbsp;|&nbsp; `
+                        + `${valSum.totalBannedCount === 0 ? '✅' : '❌'} Banned Words (${valSum.totalBannedCount}) &nbsp;|&nbsp; `
+                        + `${valSum.totalFillerCount === 0 ? '✅' : '❌'} Filler (${valSum.totalFillerCount}) &nbsp;|&nbsp; `
+                        + `${numberingOk ? '✅' : '❌'} Numbering (1..${genBlocksCount})`;
+                    chkBox.classList.remove('hidden');
+                }
+                if (pubBtn) pubBtn.disabled = !allChecksPass;
+                if (pubBtnPreview) pubBtnPreview.disabled = !allChecksPass;
+                saveActiveJobToIDB({ status: allChecksPass ? 'ready' : 'needs_review' });
+                const rb = document.getElementById('resumeJobBanner');
+                if (rb) rb.classList.add('hidden');
+
                 // Sync the title field in the form to the rendered count
                 if (generatedArticle.title) {
                     const titleEl = document.getElementById('articleTitle');
@@ -1756,8 +2455,7 @@ CONCLUSION: (2-3 inviting sentences encouraging readers to save pins to Pinteres
                 }
 
                 // Display Generation Reconciliation Count Badge
-                const countsMatch = (uploadCount === genBlocksCount && genBlocksCount === inPageImgCount);
-                const reconciliationNotice = `\n\n🔍 COUNT RECONCILIATION:\n• Uploaded Images: ${uploadCount}\n• Generated Recipe Blocks: ${genBlocksCount}\n• Rendered Images in Page: ${inPageImgCount}\n• Status: ${countsMatch ? '✅ 100% PERFECT SYNC' : '⚠️ MISMATCH DETECTED'}`;
+                const reconciliationNotice = `\n\n🔍 COUNT RECONCILIATION:\n• Uploaded Images: ${uploadCount}\n• Generated Recipe Blocks: ${genBlocksCount}\n• Rendered Images in Page: ${inPageImgCount}\n• Banned Words: ${valSum.totalBannedCount} | Filler: ${valSum.totalFillerCount}\n• Status: ${allChecksPass ? '✅ 100% READY TO PUBLISH' : '⚠️ REVIEW FLAGGED ITEMS'}`;
 
                 const alertMsg = (window.currentArticleMode === 'single')
                     ? `✅ In-Depth Single Recipe Generated Successfully!\n\n📊 Est. Words: ~${wordCount}\n📸 Process Steps: ${genBlocksCount} visual cooking steps with photos\n🍳 Features: Full Schema.org Recipe Card, Jump to Recipe & Print Buttons!${reconciliationNotice}\n\nPreview below, then click "Publish to Website"!`
@@ -1768,10 +2466,31 @@ CONCLUSION: (2-3 inviting sentences encouraging readers to save pins to Pinteres
 
             } catch (err) {
                 console.error('Generation Error:', err);
-                if (window.updateAiStatus) {
+                const rateInfo = err && err.rateInfo ? err.rateInfo : null;
+                appendJobLog(`PAUSED/ERROR: ${err.message || err}`);
+                saveActiveJobToIDB({ status: rateInfo ? 'waiting_quota' : 'error' });
+
+                // If quota/TPD wait is known, auto-schedule resume when wait completes (keeps tab alive & progress saved!)
+                if (rateInfo && rateInfo.waitSec && rateInfo.waitSec > 0 && rateInfo.waitSec <= 7200) {
+                    if (window.autoResumeTimerId) clearTimeout(window.autoResumeTimerId);
+                    const waitMs = (rateInfo.waitSec + 3) * 1000;
+                    const retryAt = rateInfo.retryAt || formatRetryAtTime(rateInfo.waitSec + 3);
+                    appendJobLog(`AUTO-SCHEDULED RESUME at ${retryAt} (in ${formatWaitDuration(rateInfo.waitSec + 3)})`);
+                    window.autoResumeTimerId = setTimeout(() => {
+                        appendJobLog('Auto-resume timer fired — resuming saved batches...');
+                        if (typeof window.generateWithGemini === 'function') window.generateWithGemini();
+                    }, waitMs);
+                    if (window.updateAiStatus) {
+                        window.updateAiStatus(
+                            `⏳ Waiting for Provider Quota — Auto-Resuming at ${retryAt}`,
+                            `${err.message}\n\n✅ Progress is saved (completed batches will NOT be regenerated).\n⏰ Keep this tab open to auto-resume at ${retryAt}, or click Retry Generation / add a Backup Key anytime.`,
+                            true
+                        );
+                    }
+                } else if (window.updateAiStatus) {
                     window.updateAiStatus(
-                        'AI Generation Error',
-                        (err.message || String(err)) + '\n\nPlease review details above. You can switch to Groq or Gemini using the buttons and try again.',
+                        'AI Generation Paused / Error',
+                        (err.message || String(err)) + '\n\n✅ Completed batches are saved in this browser — clicking Retry Generation will resume from where it stopped.',
                         true
                     );
                 } else if (aiStatusBox) {
@@ -1779,7 +2498,7 @@ CONCLUSION: (2-3 inviting sentences encouraging readers to save pins to Pinteres
                     aiStatusBox.innerHTML = `<div class="p-4 bg-red-50 border border-red-300 rounded-xl text-red-800 text-sm">❌ <strong>Error:</strong> ${err.message || err}</div>`;
                 }
                 try {
-                    alert(`❌ AI Error: ${err.message || err}`);
+                    alert(`⏳/❌ AI Status: ${err.message || err}`);
                 } catch (dialogErr) {}
             } finally {
                 if (aiBtn) {
@@ -4190,6 +4909,7 @@ ${tocItemsHTML}
                 });
 
                 setPublishButtonState(false, '✅ Published & Live on Vercel!', true);
+                try { window.clearCurrentBatchCache(true); clearActiveJobFromIDB(); } catch (cacheClrErr) {}
 
                 // FIX 7: Post-publish live self-check audit
                 let auditReport = '';
@@ -4218,6 +4938,7 @@ ${tocItemsHTML}
                 }
 
                 setPublishButtonState(false, '✅ Published & Live on Vercel!', true);
+                try { window.clearCurrentBatchCache(true); clearActiveJobFromIDB(); } catch (cacheClrErr) {}
 
                 if (vercelRes.success === true) {
                     alert(`🎉 100% SUCCESS! Article is LIVE on Vercel & Website!\n\n🔗 Post URL: https://recipes.bilalmania.com/posts/${slug}\n\n✅ Live Recipe Page Created!\n✅ Homepage & Grid Updated!\n✅ Sitemap.xml Updated!\n✅ Vercel Deployment Completed!${auditReport}`);
