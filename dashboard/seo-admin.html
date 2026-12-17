@@ -1056,7 +1056,40 @@ ${itemsHtml}
             }
         }
 
-        // IndexedDB Persistent Article Job Store (survives reload, browser close, provider limits — stores 35+ images cleanly)
+        window.providerState = {
+            groq:   { status: 'Ready', waitText: 'Ready', retryAt: '', cooldownUntil: 0, waitSec: null },
+            gemini: { status: 'Ready', waitText: 'Ready', retryAt: '', cooldownUntil: 0, waitSec: null }
+        };
+        window.currentBatchLabel = '';
+
+        function normalizeArticleSlug(slugVal, titleVal) {
+            const s = (slugVal || '').trim();
+            if (s) return s.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-|-$/g, '');
+            return (titleVal || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+        }
+
+        function resolveTwoProviders(primaryInputKey) {
+            const pKey = (primaryInputKey || localStorage.getItem('geminiApiKey') || DEFAULT_GROQ_KEY || '').trim();
+            const bKey = getValidBackupKey();
+            let groqKey = '';
+            let geminiKey = '';
+            let primaryName = 'groq';
+
+            if (pKey.startsWith('gsk_')) {
+                groqKey = pKey;
+                primaryName = 'groq';
+            } else if (isGeminiKey(pKey)) {
+                geminiKey = pKey;
+                primaryName = 'gemini';
+            }
+            if (bKey.startsWith('gsk_') && !groqKey) groqKey = bKey;
+            if (isGeminiKey(bKey) && !geminiKey) geminiKey = bKey;
+            if (!groqKey && DEFAULT_GROQ_KEY && DEFAULT_GROQ_KEY.startsWith('gsk_')) groqKey = DEFAULT_GROQ_KEY;
+
+            return { groqKey, geminiKey, primaryName };
+        }
+
+        // IndexedDB Persistent Article Job Store (survives reload, browser close, provider limits — stores 35+ images + all completed batches)
         function openJobsDB() {
             return new Promise((resolve, reject) => {
                 if (!window.indexedDB) return resolve(null);
@@ -1074,24 +1107,35 @@ ${itemsHtml}
             try {
                 const db = await openJobsDB();
                 if (!db) return;
-                const slug = (document.getElementById('articleSlug')?.value || '').trim();
-                const title = (document.getElementById('articleTitle')?.value || '').trim();
-                const keyword = (document.getElementById('focusKeyword')?.value || '').trim();
-                const category = (document.getElementById('articleCategory')?.value || '').trim();
-                const seoDescription = (document.getElementById('seoDescription')?.value || '').trim();
+                const title = (extra.title || document.getElementById('articleTitle')?.value || '').trim();
+                const rawSlug = (extra.slug || document.getElementById('articleSlug')?.value || '').trim();
+                const slug = normalizeArticleSlug(rawSlug, title);
+                const keyword = (extra.keyword || document.getElementById('focusKeyword')?.value || '').trim();
+                const category = (extra.category || document.getElementById('articleCategory')?.value || '').trim();
+                const seoDescription = (extra.seoDescription || document.getElementById('seoDescription')?.value || '').trim();
                 const imgs = (typeof uploadedImages !== 'undefined' && Array.isArray(uploadedImages)) ? uploadedImages : [];
                 if (!title && !slug && imgs.length === 0) return;
+
+                // Pull latest cached batches from localStorage if not explicitly passed in extra
+                const bc = loadBatchCache(slug, imgs.length);
+                const mergedBatches = Object.assign({}, bc.data.batches || {}, extra.batches || {});
+                const mergedModels  = Object.assign({}, bc.data.models || {}, extra.models || {});
+                const mergedMeta    = (extra.metaText !== undefined ? extra.metaText : bc.data.metaText) || '';
 
                 const job = Object.assign({
                     id: 'activeJob',
                     slug, title, keyword, category, seoDescription,
                     articleMode: window.currentArticleMode || 'listicle',
+                    imageCount: imgs.length,
                     images: imgs.map(im => ({ url: im.url, previewUrl: im.previewUrl || '', name: im.name, alt: im.alt || '', file: im.file || null })),
+                    metaText: mergedMeta,
+                    batches: mergedBatches,
+                    models: mergedModels,
                     tokensUsed: window.aiQuotaState.tokensUsed || 0,
                     jobLog: window.activeJobLog.slice(-150),
                     status: 'in_progress',
                     updatedAt: Date.now()
-                }, extra);
+                }, extra, { slug, metaText: mergedMeta, batches: mergedBatches, models: mergedModels });
 
                 const tx = db.transaction('jobs', 'readwrite');
                 tx.objectStore('jobs').put(job);
@@ -1130,7 +1174,7 @@ ${itemsHtml}
             alert('🗑️ Saved job & cached batches cleared.');
         };
 
-        // Restore backup key + any unfinished IndexedDB job on page load
+        // Restore backup key + any unfinished IndexedDB job (including exact saved batches) on page load
         window.addEventListener('DOMContentLoaded', async () => {
             try {
                 const bkStored = localStorage.getItem('backupApiKey');
@@ -1140,9 +1184,10 @@ ${itemsHtml}
 
                 const job = await loadActiveJobFromIDB();
                 if (job && (job.title || (job.images && job.images.length))) {
+                    const normSlug = normalizeArticleSlug(job.slug, job.title);
                     if (job.title && document.getElementById('articleTitle')) document.getElementById('articleTitle').value = job.title;
                     if (job.keyword && document.getElementById('focusKeyword')) document.getElementById('focusKeyword').value = job.keyword;
-                    if (job.slug && document.getElementById('articleSlug')) document.getElementById('articleSlug').value = job.slug;
+                    if (normSlug && document.getElementById('articleSlug')) document.getElementById('articleSlug').value = normSlug;
                     if (job.category && document.getElementById('articleCategory')) document.getElementById('articleCategory').value = job.category;
                     if (job.seoDescription && document.getElementById('seoDescription')) document.getElementById('seoDescription').value = job.seoDescription;
                     if (Array.isArray(job.images) && job.images.length > 0) {
@@ -1155,13 +1200,26 @@ ${itemsHtml}
                         const d = document.getElementById('jobLogDrawer');
                         if (d) d.textContent = window.activeJobLog.join('\n');
                     }
-                    const bc = loadBatchCache(job.slug, (job.images || []).length);
-                    const doneCount = Object.keys(bc.data.batches || {}).length;
-                    const totalB = Math.ceil(((job.images || []).length || 1) / 2);
+
+                    // Merge batches from IndexedDB + localStorage so restore count is ALWAYS 100% accurate
+                    const imgCnt = (job.images || []).length;
+                    const bc = loadBatchCache(normSlug, imgCnt);
+                    const mergedBatches = Object.assign({}, bc.data.batches || {}, job.batches || {});
+                    const mergedMeta = job.metaText || bc.data.metaText || '';
+                    if (bc.key && (Object.keys(mergedBatches).length > 0 || mergedMeta)) {
+                        saveBatchCache(bc.key, { metaText: mergedMeta, batches: mergedBatches, models: Object.assign({}, bc.data.models || {}, job.models || {}) });
+                    }
+                    const totalB = Math.ceil((imgCnt || 1) / 2);
+                    const doneCount = Object.keys(mergedBatches).filter(k => {
+                        const bi = parseInt(k, 10);
+                        const exp = Math.min(2, imgCnt - bi * 2);
+                        return exp > 0 && (mergedBatches[k].match(/\[RECIPE_START\]/gi) || []).length >= exp;
+                    }).length;
+
                     const banner = document.getElementById('resumeJobBanner');
                     const txt = document.getElementById('resumeJobText');
                     if (banner && txt) {
-                        txt.textContent = `🔄 Unfinished Job Restored: "${job.title || job.slug}" — ${(job.images || []).length} images loaded, ${doneCount}/${totalB} batches saved.`;
+                        txt.textContent = `🔄 Unfinished Job Restored: "${job.title || normSlug}" — ${imgCnt} images loaded, ${doneCount}/${totalB} batches saved.`;
                         banner.classList.remove('hidden');
                     }
                     window.renderAiTelemetry({ batchInfo: `Restored ${doneCount}/${totalB} batches`, tokensUsed: job.tokensUsed || 0 });
@@ -1174,19 +1232,17 @@ ${itemsHtml}
             const st = window.aiQuotaState;
             const el = document.getElementById('aiTelemetryText');
             if (el) {
+                const gSt = window.providerState.groq;
+                const mSt = window.providerState.gemini;
+                const groqStr = gSt.retryAt ? `${gSt.waitText} (retry ${gSt.retryAt})` : (gSt.waitText || 'Ready');
+                const gemStr  = mSt.retryAt ? `${mSt.waitText} (retry ${mSt.retryAt})` : (mSt.waitText || 'Ready');
                 const parts = [
-                    `Provider: ${st.provider || '—'}`,
-                    `Model: ${st.model || '—'}`
+                    `Active: ${st.provider || '—'} (${st.model || '—'})`,
+                    `Groq: ${groqStr}`,
+                    `Gemini: ${gemStr}`
                 ];
                 if (st.batchInfo) parts.push(`Batch: ${st.batchInfo}`);
                 if (st.tokensUsed) parts.push(`Tokens: ${Number(st.tokensUsed).toLocaleString()}`);
-                if (st.limitType && st.used !== null && st.limit !== null) {
-                    parts.push(`${st.limitType}: ${Number(st.used).toLocaleString()}/${Number(st.limit).toLocaleString()}`);
-                } else if (st.remainingTokens !== null) {
-                    parts.push(`Rem: ${Number(st.remainingTokens).toLocaleString()}`);
-                }
-                const waitStr = st.retryAt ? `${st.waitText} (retry ${st.retryAt})` : (st.waitText || 'Ready');
-                parts.push(`Quota/Wait: ${waitStr}`);
                 el.textContent = parts.join(' | ');
             }
             const clearBtn = document.getElementById('clearBatchCacheBtn');
@@ -1250,8 +1306,9 @@ ${itemsHtml}
         }
 
         function getActiveBatchCacheKey(slugOverride = null, imgCountOverride = null) {
-            const slug = slugOverride || (document.getElementById('articleSlug')?.value || '').trim()
-                || (document.getElementById('articleTitle')?.value || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+            const rawSlug = slugOverride || (document.getElementById('articleSlug')?.value || '').trim();
+            const titleVal = (document.getElementById('articleTitle')?.value || '').trim();
+            const slug = normalizeArticleSlug(rawSlug, titleVal);
             const cnt = (imgCountOverride !== null) ? imgCountOverride : (Array.isArray(window.uploadedImages) ? window.uploadedImages.length : (typeof uploadedImages !== 'undefined' ? uploadedImages.length : 0));
             if (!slug || !cnt) return null;
             return `cozy_batch_cache::${slug}::${cnt}`;
@@ -1528,6 +1585,7 @@ ${itemsHtml}
                 throw new Error('No valid Gemini API key configured.');
             }
             let lastErr = null;
+            let bestWaitSec = null;
             for (const key of keys) {
                 for (const model of GEMINI_MODELS) {
                     try {
@@ -1540,67 +1598,142 @@ ${itemsHtml}
                             },
                             body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] })
                         });
-                        if (!resp.ok) { lastErr = new Error('Gemini ' + model + ' HTTP ' + resp.status); appendJobLog(`ERR: Gemini ${model} HTTP ${resp.status}`); continue; }
-                        const data = await resp.json();
+                        const data = await resp.json().catch(() => ({}));
+                        if (!resp.ok) {
+                            const gMsg = data?.error?.message || ('HTTP ' + resp.status);
+                            const retryM = gMsg.match(/retry in\s+([\d\.]+)s/i);
+                            const wSec = retryM ? Math.ceil(parseFloat(retryM[1])) : (resp.status === 429 ? 60 : null);
+                            if (wSec && (bestWaitSec === null || wSec < bestWaitSec)) bestWaitSec = wSec;
+                            const errObj = new Error(`Gemini (${model}) HTTP ${resp.status}: ${gMsg}`);
+                            if (resp.status === 429) {
+                                errObj.rateInfo = { isTPD: /day|quota/i.test(gMsg), limitType: 'Gemini 429', waitSec: wSec || 60, waitText: formatWaitDuration(wSec || 60), retryAt: formatRetryAtTime(wSec || 60), summary: errObj.message };
+                            }
+                            lastErr = errObj;
+                            appendJobLog(`ERR: Gemini ${model} HTTP ${resp.status}${wSec ? ' (wait ' + wSec + 's)' : ''}`);
+                            continue;
+                        }
                         const text = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts && data.candidates[0].content.parts.map(x => x.text || '').join('');
                         if (text) {
                             const tok = data?.usageMetadata?.totalTokenCount || 0;
                             if (tok) window.aiQuotaState.tokensUsed = (window.aiQuotaState.tokensUsed || 0) + tok;
+                            window.providerState.gemini = { status: 'OK', waitText: 'OK', retryAt: '', cooldownUntil: 0, waitSec: null };
                             appendJobLog(`OK: Gemini ${model} (+${tok || '?'} tok)`);
-                            window.renderAiTelemetry({ provider: 'Gemini', model, waitText: 'OK', retryAt: '' });
+                            window.renderAiTelemetry({ provider: 'Gemini', model });
                             return text;
                         }
                         lastErr = new Error('Gemini ' + model + ' returned empty text');
                     } catch (e) { lastErr = e; }
                 }
             }
+            if (bestWaitSec !== null) {
+                window.providerState.gemini = {
+                    status: 'Rate Limited',
+                    waitText: `429 (${formatWaitDuration(bestWaitSec)})`,
+                    retryAt: formatRetryAtTime(bestWaitSec),
+                    cooldownUntil: Date.now() + bestWaitSec * 1000,
+                    waitSec: bestWaitSec
+                };
+                window.renderAiTelemetry({});
+            }
             throw lastErr || new Error('All Gemini models failed');
         }
 
+        // Bidirectional Groq <-> Gemini Auto-Rotation (only 2 providers; stops ONLY when BOTH are exhausted)
         async function callAIProvider(apiKey, prompt, maxTokensOverride = null, startModelIndex = 0) {
-            const activeKey = apiKey || localStorage.getItem('geminiApiKey') || DEFAULT_API_KEY;
-            const isGroq = activeKey.startsWith('gsk_');
-            const backupKey = getValidBackupKey();
+            const { groqKey, geminiKey, primaryName } = resolveTwoProviders(apiKey);
+            const now = Date.now();
+            const groqCooling = window.providerState.groq.cooldownUntil > now;
+            const gemCooling  = window.providerState.gemini.cooldownUntil > now;
+            const bLbl = window.currentBatchLabel ? `[${window.currentBatchLabel}] ` : '';
 
-            if (isGroq) {
-                // Primary: Groq. NEVER mask Groq rate limits with expired/missing Gemini 401!
-                // Fail over ONLY to a valid configured backup key (Gemini AIza.../AQ.... or 2nd Groq gsk_...).
-                try {
-                    return await callGroqProvider(activeKey, prompt, maxTokensOverride, 60000, startModelIndex);
-                } catch (groqErr) {
-                    if (backupKey && backupKey !== activeKey) {
-                        if (isGeminiKey(backupKey)) {
-                            appendJobLog('FAILOVER: Groq exhausted -> Backup Gemini (gemini-2.5-flash)');
-                            if (window.updateAiStatus) {
-                                window.updateAiStatus('⚡ Groq exhausted — seamlessly continuing on Backup Gemini 2.5 Flash...', groqErr.message || '');
-                            }
-                            return await callGeminiWithFailover(backupKey, prompt);
-                        } else if (backupKey.startsWith('gsk_')) {
-                            appendJobLog('FAILOVER: Primary Groq exhausted -> 2nd Groq backup key');
-                            if (window.updateAiStatus) {
-                                window.updateAiStatus('⚡ Primary Groq exhausted — switching to 2nd Groq Backup Key...', groqErr.message || '');
-                            }
-                            return await callGroqProvider(backupKey, prompt, maxTokensOverride, 60000, 0);
-                        }
-                    }
-                    // Surface the exact Groq error (limitType, used/limit, exact wait time) — NO Gemini 401!
-                    throw groqErr;
-                }
+            // Decide order: prefer primary unless primary is in cooldown and secondary is ready!
+            const order = [];
+            if (primaryName === 'groq') {
+                if (groqKey && (!groqCooling || !geminiKey || gemCooling)) order.push('groq');
+                if (geminiKey) order.push('gemini');
+                if (groqKey && !order.includes('groq')) order.push('groq');
             } else {
-                // Primary: Gemini -> Fallback: Backup key (or Groq if configured)
-                try {
-                    return await callGeminiWithFailover(activeKey, prompt);
-                } catch (geminiErr) {
-                    if (backupKey && backupKey.startsWith('gsk_')) {
-                        appendJobLog('FAILOVER: Gemini busy -> Backup Groq key');
-                        if (window.updateAiStatus) {
-                            window.updateAiStatus('🌟 Gemini busy — failing over to Backup Groq key...', geminiErr.message || '');
+                if (geminiKey && (!gemCooling || !groqKey || groqCooling)) order.push('gemini');
+                if (groqKey) order.push('groq');
+                if (geminiKey && !order.includes('gemini')) order.push('gemini');
+            }
+
+            let groqErr = null;
+            let gemErr = null;
+
+            for (let i = 0; i < order.length; i++) {
+                const prov = order[i];
+                if (prov === 'groq') {
+                    try {
+                        const res = await callGroqProvider(groqKey, prompt, maxTokensOverride, 60000, startModelIndex);
+                        window.providerState.groq = { status: 'OK', waitText: 'OK', retryAt: '', cooldownUntil: 0, waitSec: null };
+                        window.renderAiTelemetry({ provider: 'Groq' });
+                        return res;
+                    } catch (e) {
+                        groqErr = e;
+                        const wSec = e?.rateInfo?.waitSec || 60;
+                        window.providerState.groq = {
+                            status: e?.rateInfo?.limitType || 'Busy',
+                            waitText: `${e?.rateInfo?.limitType || 'Limit'}${e?.rateInfo?.used !== null && e?.rateInfo?.limit !== null ? ' ' + e.rateInfo.used + '/' + e.rateInfo.limit : ''}`,
+                            retryAt: formatRetryAtTime(wSec),
+                            cooldownUntil: Date.now() + wSec * 1000,
+                            waitSec: wSec
+                        };
+                        window.renderAiTelemetry({});
+                        if (i + 1 < order.length) {
+                            appendJobLog(`${bLbl}SWITCH: Groq -> Gemini (${e?.rateInfo?.limitType || 'error'}: ${e.message.slice(0, 90)})`);
+                            if (window.updateAiStatus) {
+                                window.updateAiStatus('🔄 Groq limit reached — auto-switching to Gemini 2.5 Flash...', `${bLbl}Continuing seamlessly on Gemini (completed batches kept)...`);
+                            }
                         }
-                        return await callGroqProvider(backupKey, prompt, maxTokensOverride, 60000, startModelIndex);
                     }
-                    throw geminiErr;
+                } else if (prov === 'gemini') {
+                    try {
+                        return await callGeminiWithFailover(geminiKey, prompt);
+                    } catch (e) {
+                        gemErr = e;
+                        const wSec = e?.rateInfo?.waitSec || 60;
+                        window.providerState.gemini = {
+                            status: 'Busy',
+                            waitText: `429 (${formatWaitDuration(wSec)})`,
+                            retryAt: formatRetryAtTime(wSec),
+                            cooldownUntil: Date.now() + wSec * 1000,
+                            waitSec: wSec
+                        };
+                        window.renderAiTelemetry({});
+                        if (i + 1 < order.length) {
+                            appendJobLog(`${bLbl}SWITCH: Gemini -> Groq (${e.message.slice(0, 90)})`);
+                            if (window.updateAiStatus) {
+                                window.updateAiStatus('🔄 Gemini limit reached — auto-switching to Groq...', `${bLbl}Continuing seamlessly on Groq (completed batches kept)...`);
+                            }
+                        }
+                    }
                 }
             }
+
+            // BOTH providers failed (or single provider failed) -> pick EARLIEST retry time between the two!
+            const waits = [
+                groqErr?.rateInfo?.waitSec || window.providerState.groq.waitSec,
+                gemErr?.rateInfo?.waitSec || window.providerState.gemini.waitSec
+            ].filter(w => typeof w === 'number' && w > 0);
+            const earliestWait = waits.length ? Math.min(...waits) : null;
+            const retryAt = earliestWait ? formatRetryAtTime(earliestWait) : '';
+            const combinedMsg = [
+                groqErr ? `Groq: ${groqErr.message}` : null,
+                gemErr  ? `Gemini: ${gemErr.message}` : null
+            ].filter(Boolean).join(' | ');
+            const finalErr = new Error(combinedMsg || 'Both Groq and Gemini are currently unavailable.');
+            if (earliestWait) {
+                finalErr.rateInfo = {
+                    isTPD: true,
+                    limitType: 'Both Exhausted',
+                    waitSec: earliestWait,
+                    waitText: formatWaitDuration(earliestWait),
+                    retryAt,
+                    summary: finalErr.message
+                };
+            }
+            throw finalErr;
         }
 
 
@@ -2225,10 +2358,21 @@ RULES: Output ONLY 1 [RECIPE_START]...[RECIPE_END] block. No markdown (** or ##)
                         return await callAIProvider(apiKey, strictPrompt, 1800, baseModelIdx);
                     }
 
-                    // Load resume cache keyed by slug + image count
-                    const batchCacheState = loadBatchCache(slug, uploadedImages.length);
+                    // Load resume cache from BOTH localStorage and IndexedDB (fixes 0/18 restore mismatch!)
+                    const normSlug = normalizeArticleSlug(slug, title);
+                    const batchCacheState = loadBatchCache(normSlug, uploadedImages.length);
                     const cacheKey = batchCacheState.key;
                     const cacheData = batchCacheState.data;
+                    try {
+                        const savedJob = await loadActiveJobFromIDB();
+                        if (savedJob && normalizeArticleSlug(savedJob.slug, savedJob.title) === normSlug && (savedJob.imageCount === uploadedImages.length || (savedJob.images || []).length === uploadedImages.length)) {
+                            if (savedJob.metaText && !cacheData.metaText) cacheData.metaText = savedJob.metaText;
+                            if (savedJob.batches) Object.assign(cacheData.batches, savedJob.batches);
+                            if (savedJob.models)  Object.assign(cacheData.models, savedJob.models);
+                            saveBatchCache(cacheKey, cacheData);
+                        }
+                    } catch (idbLoadErr) {}
+
                     const cachedBatchCount = Object.keys(cacheData.batches).filter(k => {
                         const bi = parseInt(k, 10);
                         const s = bi * BATCH_SIZE;
@@ -2238,24 +2382,35 @@ RULES: Output ONLY 1 [RECIPE_START]...[RECIPE_END] block. No markdown (** or ##)
                     const remainingBatchesCount = totalBatches - cachedBatchCount;
                     const needMeta = !(cacheData.metaText && cacheData.metaText.includes('[TAKEAWAYS_START]'));
 
-                    // Reset banned-word banner
+                    // Reset banned-word banner & persist initial job state with normalized slug
                     const flagBanner = document.getElementById('bannedWordFlagBanner');
                     if (flagBanner) { flagBanner.classList.add('hidden'); flagBanner.innerHTML = ''; }
+                    saveActiveJobToIDB({ slug: normSlug, title, keyword, category, seoDescription, metaText: cacheData.metaText, batches: cacheData.batches, models: cacheData.models, status: 'running' });
 
-                    // Pre-flight Groq quota check BEFORE Batch 1
+                    // Dual-provider Pre-flight Check BEFORE Batch 1 (never stop if EITHER Groq or Gemini can run!)
                     let startModelIdx = 0;
-                    const effectiveKey = apiKey || localStorage.getItem('geminiApiKey') || DEFAULT_API_KEY;
-                    if (effectiveKey && effectiveKey.startsWith('gsk_') && (remainingBatchesCount > 0 || needMeta)) {
+                    const { groqKey, geminiKey } = resolveTwoProviders(apiKey);
+                    if (groqKey && (remainingBatchesCount > 0 || needMeta)) {
                         if (aiStatusBox) {
-                            aiStatusBox.innerHTML = `<div class="p-3 bg-purple-50 rounded-lg border border-purple-200 text-sm text-purple-800 flex items-center gap-2"><div class="loading-spinner inline-block" style="width:16px;height:16px;border-width:2px;"></div> Checking Groq daily quota before starting (${remainingBatchesCount} batch(es) left, ${cachedBatchCount} cached)...</div>`;
+                            aiStatusBox.innerHTML = `<div class="p-3 bg-purple-50 rounded-lg border border-purple-200 text-sm text-purple-800 flex items-center gap-2"><div class="loading-spinner inline-block" style="width:16px;height:16px;border-width:2px;"></div> Checking Groq &amp; Gemini quota before starting (${remainingBatchesCount} batch(es) left, ${cachedBatchCount} cached)...</div>`;
                         }
-                        const preflight = await preflightGroqQuotaCheck(effectiveKey, remainingBatchesCount, needMeta);
+                        const preflight = await preflightGroqQuotaCheck(groqKey, remainingBatchesCount, needMeta);
                         if (!preflight.ok) {
-                            const bk = getValidBackupKey();
-                            if (bk && bk !== effectiveKey) {
-                                appendJobLog('Pre-flight: Groq daily quota full — continuing seamlessly on Backup Provider!');
+                            const wSec = preflight.info?.waitSec || 900;
+                            window.providerState.groq = {
+                                status: preflight.info?.limitType || 'TPD',
+                                waitText: `${preflight.info?.limitType || 'Limit'}${preflight.info?.used !== null && preflight.info?.limit !== null ? ' ' + preflight.info.used + '/' + preflight.info.limit : ''}`,
+                                retryAt: preflight.info?.retryAt || formatRetryAtTime(wSec),
+                                cooldownUntil: Date.now() + wSec * 1000,
+                                waitSec: wSec
+                            };
+                            window.renderAiTelemetry({});
+                            if (geminiKey) {
+                                appendJobLog(`Pre-flight: Groq exhausted (${window.providerState.groq.waitText}) — starting directly on Gemini!`);
                             } else {
-                                throw new Error(preflight.reason);
+                                const pfErr = new Error(preflight.reason);
+                                pfErr.rateInfo = preflight.info;
+                                throw pfErr;
                             }
                         }
                         startModelIdx = preflight.startModelIndex || 0;
@@ -2316,6 +2471,7 @@ CONCLUSION: (2-3 inviting sentences encouraging readers to save pins to Pinteres
                             continue;
                         }
 
+                        window.currentBatchLabel = `Batch ${b + 1}/${totalBatches}`;
                         window.renderAiTelemetry({ batchInfo: `${b + 1}/${totalBatches} (Recipes ${start + 1}–${end})` });
                         if (aiStatusBox) {
                             aiStatusBox.innerHTML = `<div class="p-3 bg-amber-50 rounded-lg border border-amber-200 text-sm text-amber-800 flex items-center gap-2"><div class="loading-spinner inline-block" style="width:16px;height:16px;border-width:2px;"></div> Generating Part ${b + 1}/${totalBatches} (Recipes ${start + 1}–${end} of ${uploadedImages.length})... ${cachedBatchCount > 0 ? `[Resumed — ${cachedBatchCount} cached]` : ''}</div>`;
@@ -2329,7 +2485,7 @@ CONCLUSION: (2-3 inviting sentences encouraging readers to save pins to Pinteres
                             cacheData.batches[String(b)] = batchText.trim();
                             cacheData.models[String(b)] = window.aiQuotaState.model || '';
                             saveBatchCache(cacheKey, cacheData);
-                            saveActiveJobToIDB({ status: 'in_progress' });
+                            saveActiveJobToIDB({ slug: normSlug, title, keyword, category, seoDescription, metaText: cacheData.metaText, batches: cacheData.batches, models: cacheData.models, status: 'in_progress' });
                             batchTextsArray.push(batchText.trim());
                         }
                     }
