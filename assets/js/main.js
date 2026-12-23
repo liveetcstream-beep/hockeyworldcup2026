@@ -248,7 +248,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // =========================================================================
     // UNIFIED ADSENSE MANAGER — LAZY LOAD + EMPTY SLOT COLLAPSE + SIDEBAR CHECK
     // =========================================================================
-    (function initAdManager() {
+    (function initAdManager() { if (location.hostname!=="hockeyworldcup2026schedule.com"&&location.hostname!=="www.hockeyworldcup2026schedule.com") return;
         const adUnits = Array.from(document.querySelectorAll('ins.adsbygoogle'));
         if (!adUnits.length) return;
 
