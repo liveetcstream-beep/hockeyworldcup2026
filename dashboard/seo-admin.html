@@ -4880,7 +4880,7 @@ ${tocItemsHTML}
             const plainLiveHtml = (generatedArticle.htmlContent || '').replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ');
             const liveBanned = findBannedAlcoholWord(plainLiveHtml);
             const liveFiller = findFillerPhrase(plainLiveHtml);
-            if (liveBanned || liveFiller) {
+            if (liveBanned) {
                 const issues = [];
                 if (liveBanned) issues.push(`Banned word detected: "${liveBanned}"`);
                 if (liveFiller) issues.push(`Filler phrase detected: "${liveFiller}"`);
